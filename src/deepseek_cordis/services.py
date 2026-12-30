@@ -9,9 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .effects import _active_effects
 from .errors import CordisError
-from .fiber import FiberState, _executing
 from .scope import ScopeLabel, _config
 
 logger = logging.getLogger(__name__)
@@ -50,7 +48,7 @@ class _Binding:
     generation: int
     check: Callable[[], bool] | None
     label: ScopeLabel
-    dependents: set[Fiber] = field(default_factory=set)
+    dependents: set[Fiber]
     released: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -75,25 +73,39 @@ class ServiceRegistry:
 
     @staticmethod
     def _available(binding: _Binding) -> bool:
-        return binding.fiber.state is FiberState.ACTIVE and binding.fiber.uid is not None
+        return binding.fiber.is_ready
 
-    def require(self, ctx: Context, name: str) -> object:
+    def locate(self, ctx: Context, name: str) -> tuple[Fiber | None, _Binding | None]:
+        """Walk up from a view to what admits its access to a service.
+
+        Returns an owned binding without a Fiber, or the Fiber that injects the service
+        with its loaded binding, if any. Both are None when nothing declares the service
+        before the walk leaves the view's isolate() boundary for that name.
+        """
         name = _name(name)
         label = ctx.service_scope(name)
+        boundary = ctx._isolation.get(name)
         fiber = ctx.fiber
         while True:
-            if fiber._store is not None:
-                binding = fiber._store.get(name)
-                if binding is not None and binding.label is label:
-                    return binding.value
             owned = fiber._owned_bindings.get((name, label))
             if owned is not None:
-                return owned.value
-            if name in fiber._inject and fiber.ctx.service_scope(name) is label:
-                raise CordisError("INACTIVE_SERVICE", f'required service "{name}" is inactive')
-            if fiber is self._root.fiber or fiber.parent.service_scope(name) is not label:
-                raise CordisError("UNDECLARED_SERVICE", f'service "{name}" was not injected')
+                return None, owned[-1]
+            if fiber.ctx._isolation.get(name) is not boundary:
+                return None, None
+            binding = (fiber._store or {}).get(name)
+            if binding is not None or name in fiber._inject:
+                return fiber, binding
+            if fiber is self._root.fiber:
+                return None, None
             fiber = fiber.parent.fiber
+
+    def require(self, ctx: Context, name: str) -> object:
+        fiber, binding = self.locate(ctx, name)
+        if binding is not None:
+            return binding.value
+        if fiber is not None:
+            raise CordisError("INACTIVE_SERVICE", f'required service "{name}" is inactive')
+        raise CordisError("UNDECLARED_SERVICE", f'service "{name}" was not injected')
 
     def set(self, ctx: Context, name: str, value: object) -> None:
         self._assert_loop()
@@ -114,14 +126,16 @@ class ServiceRegistry:
             raise TypeError("service availability check must be a synchronous callable")
 
         key = (name, ctx.service_scope(name))
+        dependents: set[Fiber] = set()
 
         def register() -> object:
             if key in self._bindings:
                 raise CordisError("DUPLICATE_SERVICE", f'service "{name}" is already provided')
             self._generation += 1
-            binding = _Binding(name, value, ctx.fiber, self._generation, check, key[1])
+            binding = _Binding(name, value, ctx.fiber, self._generation, check, key[1], dependents)
             self._bindings[key] = binding
-            ctx.fiber._owned_bindings[key] = binding
+            slot = ctx.fiber._owned_bindings.setdefault(key, [])
+            slot.append(binding)
             if self._available(binding):
                 self.notify((key,))
 
@@ -130,29 +144,32 @@ class ServiceRegistry:
                     del self._bindings[key]
                 self.notify((key,))
                 await self.wait_dependents(binding)
-                if ctx.fiber._owned_bindings.get(key) is binding:
+                slot.remove(binding)
+                if not slot:
                     del ctx.fiber._owned_bindings[key]
 
             return remove
 
-        return ctx.effect(register, f'ctx.provide("{name}")')
+        handle = ctx.effect(register, f'ctx.provide("{name}")')
+        # Reject a cyclic public await without letting the withdrawal itself
+        # skip any consumer that is still using the service.
+        handle._dependents = dependents
+        return handle
 
     async def wait_dependents(self, binding: _Binding) -> None:
-        # Ancestors and currently executing owners cannot join themselves through
-        # a provision they are disposing. Their structural teardown already owns it.
+        # Structural ancestors already own this teardown. A caller who merely
+        # requested it is still a real dependent, even during its own setup.
         excluded: set[Fiber] = {binding.fiber}
         parent = binding.fiber
         while parent is not self._root.fiber:
             parent = parent.parent.fiber
             excluded.add(parent)
-        excluded.update(_executing.get())
-        excluded.update(effect.owner for effect in _active_effects.get())
         while binding.dependents - excluded:
             binding.released.clear()
             await binding.released.wait()
 
     def refresh(self, fiber: Fiber) -> None:
-        if fiber.uid is None:
+        if fiber.is_disposed:
             return
         candidates: dict[str, _Binding] = {}
         for name in fiber._inject:
@@ -170,12 +187,12 @@ class ServiceRegistry:
                         raise TypeError("service availability checks must be synchronous")
                     if not result:
                         continue
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.exception("Service %s availability check failed", name)
                 continue
             if self._bindings.get(key) is binding and self._available(binding):
                 candidates[name] = binding
-        if fiber.uid is None:
+        if fiber.is_disposed:
             return
         fiber._bindings = candidates
         epoch = (

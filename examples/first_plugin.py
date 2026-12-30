@@ -12,7 +12,7 @@ def greeter(ctx: Context, config: object) -> object:
 
 async def main() -> None:
     root = Context()
-    fiber = await root.plugin(greeter)
+    fiber = await root.use(greeter)
     root.emit("hello", "Cordis")
     await fiber.dispose()
     root.emit("hello", "listener already removed")

@@ -222,7 +222,7 @@ async def test_validation_failure_retains_error_skips_setup_and_drains_owned_eff
 
 
 @pytest.mark.asyncio
-async def test_restart_revalidates_raw_input_and_retains_last_success_on_failure() -> None:
+async def test_restart_revalidates_raw_input_and_only_update_recovers_from_failure() -> None:
     raw = object()
     results = [object(), object()]
     inputs: list[object] = []
@@ -245,7 +245,11 @@ async def test_restart_revalidates_raw_input_and_retains_last_success_on_failure
     assert caught.value is failure
     assert fiber.config is results[0]
     assert seen == [results[0]]
-    await fiber.restart()
+    with pytest.raises(ValueError) as retained:
+        await fiber.restart()
+    assert retained.value is failure
+    assert inputs == [raw, raw]
+    await fiber.update(raw)
     assert inputs == [raw, raw, raw]
     assert seen == results
     assert fiber.error is None

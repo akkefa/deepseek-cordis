@@ -359,6 +359,22 @@ async def test_inspection_returns_stable_immutable_snapshots() -> None:
 
 
 @pytest.mark.asyncio
+async def test_plugin_is_a_deprecated_alias_of_use() -> None:
+    """Harness 6e83b26: cordis-core-use.spec.ts."""
+    root = Context()
+    calls: list[object] = []
+
+    def plugin(ctx: Context, config: object) -> None:
+        calls.append(config)
+
+    first = await root.use(plugin, "use")
+    second = await root.plugin(plugin, "plugin")
+    assert calls == ["use", "plugin"]
+    assert first.runtime is second.runtime
+    await root.fiber.dispose()
+
+
+@pytest.mark.asyncio
 async def test_mount_from_disposed_or_unloading_owner_is_rejected() -> None:
     root = Context()
     errors: list[str] = []
@@ -371,7 +387,7 @@ async def test_mount_from_disposed_or_unloading_owner_is_rejected() -> None:
 
     fiber = await root.plugin(lambda inner, config: cleanup)
     await fiber.restart()
-    assert errors == ["INACTIVE_EFFECT"]
+    assert errors == ["NOT_LIVE"]
     await fiber.dispose()
     with pytest.raises(CordisError):
         fiber.ctx.plugin(lambda inner, config: None)

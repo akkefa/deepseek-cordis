@@ -1,13 +1,15 @@
 # Plugin mounting and runtime identity
 
-`ctx.plugin(plugin, config=None)` returns a new Fiber immediately. Await it to
-settle setup and expose setup errors. Mounting requires a running event loop.
+`ctx.use(plugin, config=None)` returns a new Fiber immediately. Await it to
+settle setup and expose setup errors. Mounting requires a running event loop and a
+LOADING or ACTIVE parent. `ctx.plugin` is the deprecated name of the same method.
 The child Context inherits the mounting view's metadata, belongs to its parent
 Fiber, and shares its root Registry. Disposing a parent joins its children even
 when they are still setting up or unloading.
 
 ```python
-fiber = await ctx.plugin(worker, {"label": "worker"})
+fiber = await ctx.use(worker, {"label": "worker"})
+await fiber.update({"label": "renamed"})
 await fiber.restart()
 await fiber.dispose()
 ```
@@ -20,7 +22,7 @@ method may return an effect result, including an awaitable. The constructed
 instance itself is not a disposer. Constructor resources belong in ctx.effect.
 
 Each executable callback has one PluginRuntime per root. Every mount still has
-its own Fiber, uid, config and resources. Python bound methods use instance and
+its own Fiber, id, config and resources. Python bound methods use instance and
 function identity, so repeated reads of an object's apply method share a record.
 Equal or unhashable callable instances remain distinct. Names come from the
 first mount's string name, otherwise the callback name; apply/lambda names are
@@ -31,7 +33,7 @@ omitted. Separate roots never share records.
 and runtime.fibers are immutable snapshots. Fiber.runtime is None for root and
 direct low-level Fibers; registered mounts retain their record for inspection
 through teardown. Restart keeps the same runtime. Failed setup stays registered
-until disposal, allowing lifecycle inspection or retry.
+until disposal, allowing lifecycle inspection or a retry through fiber.update.
 
 Disposal removes a mount from the registry immediately; completion of cleanup
 requires awaiting disposal. The last mount removes the record. Parent ownership
@@ -57,10 +59,10 @@ concurrently. Within a collected effect, cleanup is sequential.
 Phase 5 adds reactive services: declare inject as a list/tuple of names or a
 name-to-config mapping. Context.inject(dependencies, callback) mounts the same
 callback form conveniently. See services.md for availability and snapshots; copied config mappings become
-per-mount intercept layers.
+per-mount service config, which ctx.intercept() can override.
 Phase 10 accepts Config validators with callable validate(value). Configuration
 is normalized before activation; without a validator it passes by identity.
-See [config.md](config.md). Internal events and terminal Context disposal remain future work;
+See [config.md](config.md). Terminal Context disposal remains future work;
 root Fiber disposal preserves restart semantics.
 
 ## Service class plugins (Phase 6)

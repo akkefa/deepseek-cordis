@@ -15,7 +15,7 @@ def worker(ctx, config):
 
 
 manifest = inspect_plugin(worker)
-fiber = ctx.plugin(PluginSpec(worker, PluginMeta(inject=["database"])))
+fiber = ctx.use(PluginSpec(worker, PluginMeta(inject=["database"])))
 ```
 
 A spec or decorator supplies a complete declaration; it does not merge missing
@@ -29,7 +29,7 @@ name, except apply and lambda. No method scanning or method injection occurs.
 | Field | Behavior |
 |---|---|
 | name | Optional display name; does not identify the executable or service slot |
-| inject | Required service names or name-to-config mappings; drives each mount's reactive dependencies and intercept layers |
+| inject | Required service names or name-to-config mappings; drives each mount's reactive dependencies and its lowest-priority service config |
 | provide | Copied, ordered, deduplicated service names; descriptive for general plugins |
 | intercept | Copied name-to-bool capability declarations; does not install handlers or config layers |
 | config | Synchronous validator reference, conventionally Config; validate(value) normalizes each activation |

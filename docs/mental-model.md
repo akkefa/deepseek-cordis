@@ -14,7 +14,7 @@ is the view through which it creates resources and reads services.
 | Effect | Collects reversible setup and gives its owner a cleanup handle | An independent owner for unrelated background Tasks |
 
 A root Context already owns an ACTIVE root Fiber. Ordinary views keep that owner.
-Mounting with ctx.plugin creates a child Fiber and a new owning Context. A child
+Mounting with ctx.use creates a child Fiber and a new owning Context. A child
 mounted from a plugin belongs to that plugin, even when it is still PENDING.
 
 ```mermaid
@@ -32,7 +32,7 @@ Disposing B removes S. Root disposal drains both branches, then restarts the roo
 
 ## Mounting settles current work
 
-ctx.plugin returns a Fiber immediately, after registering child ownership. Plugin
+ctx.use returns a Fiber immediately, after registering child ownership. Plugin
 setup is scheduled on the running event loop. Awaiting the Fiber settles its current
 transition and returns the same object, or rethrows its retained startup error.
 A mount without dependencies can activate; a mount with missing dependencies stays
@@ -47,7 +47,7 @@ names and loader row IDs do not change callback identity.
 
 A provider registers a named binding owned by its Fiber. Loading providers are not
 available to dependents until ACTIVE. An injected consumer receives a snapshot of
-its required bindings during setup. ctx.require reads that snapshot and compatible
+its required bindings as it enters LOADING. ctx.require reads that snapshot and compatible
 ancestor-owned bindings; ctx.get reads the current visible service without requiring
 an injection declaration. These explicit APIs replace JavaScript property proxies.
 
@@ -67,14 +67,18 @@ stateDiagram-v2
     UNLOADING --> PENDING: required service absent
     UNLOADING --> LOADING: next activation ready
     UNLOADING --> FAILED: startup error retained
-    FAILED --> LOADING: explicit restart or dependency retry
-    PENDING --> UNLOADING: dispose owned resources
+    FAILED --> LOADING: update with new config
+    PENDING --> DISPOSED: child disposal
+    FAILED --> DISPOSED: child disposal
     UNLOADING --> DISPOSED: child disposal
     DISPOSED --> [*]
 ```
 
 This diagram describes mounted child Fibers. Child disposal is terminal; root
-Fiber disposal uses unload/reload and returns the root to ACTIVE with uid 0.
+Fiber disposal uses unload/reload and returns the root to ACTIVE with id 0.
+A Fiber accepts new effects, listeners, tasks and children only while it is live:
+LOADING or ACTIVE. A FAILED Fiber waits for fiber.update; restart and returning
+dependencies do not retry it.
 Registry removal occurs when child disposal is requested, before cleanup finishes.
 Await the disposal handle to know teardown has joined.
 
@@ -104,8 +108,15 @@ if cleanup is not None:
 
 This is an API fragment inside async plugin/application code. Public handles are
 single-shot. Automatic owner teardown still joins removal already in progress.
-Do not await your own or an ancestor's lifecycle from its setup/cleanup; cycle guards
-raise REENTRANT_AWAIT. Request restart there, then let an external caller await it.
+Do not await your own or an ancestor's teardown from setup or cleanup. The same
+applies to a required service: the provider has to wait for you. Request the
+transition and let an external caller await it. A detected cycle raises
+`REENTRANT_AWAIT` without abandoning the underlying cleanup.
+
+Start owned background work with `fiber.task`. Unloading aborts `fiber.signal`
+and waits for those tasks before releasing effects or required services, even
+when plugin setup failed. See
+[background tasks](lifecycle.md#background-tasks).
 
 ## Services, scopes and caller configuration
 
@@ -117,8 +128,8 @@ instance but does not call start automatically.
 isolate changes one service's identity label, hiding other implementations for that
 name. Reuse ScopeLabel to share a slot between views. intercept adds service-specific
 operation options; it does not create middleware or transform every service call.
-Service.resolve_config chooses explicit ctx, current_context(), then its defining
-context, and merges base, ancestor layers and head.
+Service.resolve_intercept chooses explicit ctx, current_context(), then its defining
+context, and merges injected config first, then intercepts from the root to the caller.
 
 with caller.scope() supplies task-local caller configuration. Service.ctx remains
 the defining owner, so effects created through it still belong to the provider.
@@ -126,21 +137,23 @@ Retained methods are ordinary Python methods. Scoped events need an explicit
 filter such as service.matches_scope; isolation does not filter every emission.
 
 Plugin configuration is separate: a declared synchronous validator resolves raw
-input before each activation, including defaults/transforms. Fiber.raw_config keeps
-input identity and Fiber.config exposes the last successful resolution. Operation
-intercepts are not automatically fed into that validator.
+input before each activation, including defaults/transforms. `Fiber.update` validates
+before committing a loaded plugin's input, then restarts it unless the plugin
+applies the change itself. Pending and failed plugins validate at their next load.
+`Fiber.raw_config` keeps input identity and `Fiber.config` exposes the last successful
+resolution. Operation intercepts are not automatically fed into that validator.
 
 ## Events and the optional loader
 
 emit and bail call synchronous listeners inline; use parallel or serial for async
-callbacks. parallel settles every listener and aggregates errors. serial/bail stop
-at a meaningful result: only None and False mean continue, so zero/empty values
-can stop dispatch. waterfall lets listeners wrap a zero-argument next_ continuation.
-Arguments stay fixed along the chain; a listener that skips next_ vetoes the tail.
+callbacks. emit and parallel run every listener and group their errors. serial/bail stop
+at the first result other than None, so False, zero and empty values stop dispatch.
+waterfall lets listeners wrap a zero-argument next_ continuation. Arguments stay fixed
+along the chain; a listener that skips next_ vetoes the tail.
 
-Events use root-shared listener snapshots. Registration belongs to the listener's
-owner; unloading removes it. A running async dispatch belongs to its caller and
-is not automatically joined by owner disposal.
+Events use root-shared listener snapshots. Unloading a listener's owner removes its
+registration. A dispatch that has not reached it yet will skip it. A running async
+dispatch belongs to its caller and is not automatically joined by owner disposal.
 
 Loader supplies explicit imports and ordered batches over these same APIs. Every
 batch has an owner Fiber, and its handle exposes real entry Fibers. It mounts all

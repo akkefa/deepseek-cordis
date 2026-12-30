@@ -11,7 +11,15 @@ from collections.abc import AsyncIterator, Awaitable, Generator
 
 import pytest
 
-from deepseek_cordis import Context, CordisError, Effect, EffectMeta, Fiber, FiberState
+from deepseek_cordis import (
+    Context,
+    CordisError,
+    Effect,
+    EffectMeta,
+    Fiber,
+    FiberError,
+    FiberState,
+)
 
 
 async def join(value: Awaitable[None] | None) -> None:
@@ -125,6 +133,7 @@ async def test_owner_unload_waits_for_effect_setup_and_async_cleanup() -> None:
     ctx = Context()
     started, setup_gate = asyncio.Event(), asyncio.Event()
     cleanup_started, cleanup_gate = asyncio.Event(), asyncio.Event()
+    closed = asyncio.Event()
 
     async def setup() -> object:
         ctx.fiber.restart()  # Owner request made inside effect setup.
@@ -134,6 +143,7 @@ async def test_owner_unload_waits_for_effect_setup_and_async_cleanup() -> None:
         async def cleanup() -> None:
             cleanup_started.set()
             await cleanup_gate.wait()
+            closed.set()
 
         return cleanup
 
@@ -145,6 +155,8 @@ async def test_owner_unload_waits_for_effect_setup_and_async_cleanup() -> None:
     assert not waiter.done()
     cleanup_gate.set()
     await waiter
+    assert closed.is_set()
+    assert not ctx.fiber.cleanup_errors
     assert ctx.fiber.state is FiberState.ACTIVE
     assert ctx.fiber.get_effects() == ()
 
@@ -337,7 +349,7 @@ async def test_cleanup_cannot_escape_owner_unload_but_manual_cleanup_can_registe
 
 
 @pytest.mark.asyncio
-async def test_effects_are_legal_pending_and_loading_and_drain_after_failure() -> None:
+async def test_effects_are_rejected_pending_and_drain_after_loading_failure() -> None:
     calls: list[str] = []
 
     def setup(ctx: Context, config: object) -> None:
@@ -347,11 +359,15 @@ async def test_effects_are_legal_pending_and_loading_and_drain_after_failure() -
     fiber = Fiber(Context(), setup)
     fiber._set_epoch(None)
     await fiber
-    fiber.ctx.effect(lambda: lambda: calls.append("pending"))
+    with pytest.raises(FiberError) as rejected:
+        fiber.ctx.effect(lambda: pytest.fail("rejected effects must not run"))
+    assert rejected.value.code == "NOT_LIVE"
     fiber._set_epoch(())
     with pytest.raises(ValueError):
         await fiber
-    assert calls == ["loading", "pending"]
+    assert calls == ["loading"]
+    with pytest.raises(FiberError):
+        fiber.ctx.effect(lambda: pytest.fail("a FAILED Fiber is not live"))
     await fiber.dispose()
 
 

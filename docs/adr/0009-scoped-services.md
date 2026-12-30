@@ -1,3 +1,6 @@
+> The priority of injected config and access across a reused isolation label were replaced by
+> [ADR 0021](0021-harness-4-3-contracts.md).
+
 # ADR 0009: Named isolation slots and task-local config callers
 
 Status: accepted for Phase 8.

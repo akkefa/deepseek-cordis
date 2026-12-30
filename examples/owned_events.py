@@ -17,7 +17,7 @@ def listeners(ctx: Context, config: object) -> None:
 
 async def main() -> None:
     root = Context()
-    fiber = await root.plugin(listeners)
+    fiber = await root.use(listeners)
     root.emit("notice", "hello")
     root.emit("notice", "already consumed")
     await root.parallel("job", "work")

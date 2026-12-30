@@ -1,3 +1,6 @@
+> [ADR 0022](0022-lifecycle-waits.md) replaces the executing-owner exclusion during removal.
+> Retrying failed consumers on notification was replaced by [ADR 0021](0021-harness-4-3-contracts.md).
+
 # ADR 0006: Owned bindings and reactive activation snapshots
 
 Status: accepted for Phase 5.

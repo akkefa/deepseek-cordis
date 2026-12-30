@@ -91,10 +91,17 @@ stop before their next advance once disposal invalidates collection; an advance
 already in flight may yield one final cleanup, which is collected and drained.
 Python generators are closed deterministically to run finally blocks.
 
-Sync setup failure rolls back immediately where possible and rethrows the
-original error. Async rollback stays owned until it completes. Awaiting a failed
-async effect observes its setup error after rollback. Dropped async failures are
-retrieved and logged, rather than escaping as unobserved Task exceptions.
+An independent `ctx.effect()` rolls back a synchronous setup failure immediately
+where possible and rethrows the original error. Async rollback stays owned until it
+completes. Awaiting a failed async effect observes its setup error after rollback.
+Dropped async failures are retrieved and logged.
+
+Plugin setup has a different rollback boundary. If a plugin generator yields a
+cleanup and then raises, the Fiber aborts its signal and waits for its tasks before
+running that cleanup. A task can finish using the resource and the cleanup can
+safely join that task. This applies to yielded callbacks, not to the generator's
+own `finally` block, which runs when the generator exits.
+
 Cleanup failure is retained for structural joins. A single cleanup error is
 re-raised unchanged; multiple errors form a BaseExceptionGroup (ExceptionGroup
 when all members are ordinary Exceptions).
@@ -104,8 +111,9 @@ drains all collected callbacks before reporting errors. This prevents remaining
 owned resources from being abandoned after one failure. Ownership/drain-all
 behavior has explicit tests and is not claimed as identical compatibility.
 
-New effect registration is rejected during owner UNLOADING or after disposal,
-but remains legal for PENDING/LOADING/ACTIVE/FAILED owners. Manual cleanup while
+New effect registration needs a LOADING or ACTIVE owner. PENDING, FAILED, UNLOADING and
+DISPOSED owners raise `FiberError("NOT_LIVE")` before setup runs. A disposal request
+during LOADING does not end liveness until unloading starts. Manual cleanup while
 the owner is ACTIVE can register another separately owned effect, matching the
 source's state guard. A cleanup-time registration during owner unload is rejected.
 
@@ -116,14 +124,15 @@ than deadlocking. Request owner shutdown without awaiting the cycle and let an
 external owner settle it. An effect whose setup never settles can block drain,
 consistent with source. Async setup and async cleanup require a running owner
 loop; dispose async resources inside that loop. Arbitrary user-created background
-Tasks are not automatically owned; register an explicit cleanup for them.
+Tasks are not automatically owned; register an explicit cleanup for them, or start
+them with [fiber.task](lifecycle.md#background-tasks) so cleanup waits for them.
 
 ## Test evidence
 
 The effect tests cover sync/async setup and cleanup, manual/automatic disposal, single-shot behavior,
 collection order, nested ownership and metadata, sync/async rollback, invalid
 results, in-flight owner/outer joins, generator abortion/finalization, plugin
-generator setup, pending/loading registration, cleanup-time rejection, waiter
+generator setup, pending rejection, loading registration, cleanup-time rejection, waiter
 cancellation, explicit ownership, cross-owner rejection, reentrancy, cleanup
 error drainage and no remaining effect Tasks in the tested complete drain.
 Later registry, service, event and compatibility tests exercise integration with

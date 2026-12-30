@@ -157,7 +157,7 @@ class Loader:
                     PluginSpec(plugin.plugin if isinstance(plugin, PluginSpec) else plugin, meta),
                 )
             )
-        owner = self.ctx.plugin(_batch)
+        owner = self.ctx.use(_batch)
         mounted: dict[str, Fiber] = {}
         try:
             # Complete synchronous mounting before any plugin begins setup.
@@ -170,7 +170,7 @@ class Loader:
                 )
             await owner
             await _settle(tuple(mounted.values()))
-            if owner.uid is None:
+            if owner.is_disposed:
                 raise RuntimeError("loader batch owner was disposed during loading")
             return LoadedPlugins(owner, mounted)
         except BaseException:

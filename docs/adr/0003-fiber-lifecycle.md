@@ -1,3 +1,5 @@
+> Retrying a failed setup through restart was replaced by [ADR 0021](0021-harness-4-3-contracts.md).
+
 # ADR 0003: Serialized async Fiber lifecycle
 
 Status: accepted for Phase 2; effects/registry/services remain deferred.

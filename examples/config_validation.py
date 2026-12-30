@@ -34,12 +34,12 @@ class Server(Service):
 async def main() -> None:
     root = Context()
     raw: dict[str, object] = {}
-    fiber = await root.plugin(Server, raw)
+    fiber = await root.use(Server, raw)
     assert fiber.raw_config is raw
     assert fiber.config == {"host": "localhost", "port": 8080}
     await fiber.restart()
     await fiber.dispose()
-    invalid = root.plugin(Server, {"port": -1})
+    invalid = root.use(Server, {"port": -1})
     try:
         await invalid
     except ValidationError as error:

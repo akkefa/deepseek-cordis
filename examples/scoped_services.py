@@ -12,14 +12,14 @@ class Database(Service):
 
     async def query(self) -> object:
         await asyncio.sleep(0)
-        return self.resolve_config().get("timeout", "default")
+        return self.resolve_intercept().get("timeout", "default")
 
 
 async def main() -> None:
     root = Context()
     private = root.isolate("database")
-    await root.plugin(Database)
-    await private.plugin(Database)
+    await root.use(Database)
+    await private.use(Database)
     database = private.get("database")
     assert isinstance(database, Database)
     assert database is not root.get("database")

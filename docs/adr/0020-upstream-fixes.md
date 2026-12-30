@@ -1,3 +1,7 @@
+> [ADR 0022](0022-lifecycle-waits.md) replaces the executing-owner exclusion during removal.
+> The refusals of metadata/intercept precedence, isolation boundaries and `Fiber.update` were
+> replaced by [ADR 0021](0021-harness-4-3-contracts.md).
+
 # ADR 0020: Selected upstream fixes, 2026-10-16
 
 Status: accepted for this update.

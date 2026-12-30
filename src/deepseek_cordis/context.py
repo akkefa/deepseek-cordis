@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Self
 
-from .scope import ScopeLabel, _config, _current_context
+from .scope import ScopeLabel, _config, _current_context, _Isolation
 
 if TYPE_CHECKING:
     from .effects import Effect
@@ -64,7 +64,7 @@ class Context:
 
     def __init__(self) -> None:
         self._default_labels: dict[str, ScopeLabel] = {}
-        self._isolation: Mapping[str, ScopeLabel] = MappingProxyType({})
+        self._isolation: Mapping[str, _Isolation] = MappingProxyType({})
         self._intercepts: tuple[Mapping[str, Mapping[str, object]], ...] = ()
         self._parent: Context | None = None
         self._root: Context = self
@@ -121,9 +121,13 @@ class Context:
         """Root-local runtime records shared by ordinary views and plugin scopes."""
         return self._registry
 
-    def plugin(self, plugin: object, config: object = None) -> Fiber:
+    def use(self, plugin: object, config: object = None) -> Fiber:
         """Mount a plugin in this context and return its actual awaitable Fiber."""
         return self.registry.mount(self, plugin, config)
+
+    def plugin(self, plugin: object, config: object = None) -> Fiber:
+        """Deprecated: use ``use``."""
+        return self.use(plugin, config)
 
     def provide(
         self, name: str, value: object = None, *, check: Callable[[], bool] | None = None
@@ -147,7 +151,7 @@ class Context:
         """Mount a callback that reloads when its required bindings change."""
         from types import SimpleNamespace
 
-        return self.plugin(SimpleNamespace(inject=dependencies, apply=callback))
+        return self.use(SimpleNamespace(inject=dependencies, apply=callback))
 
     def refresh_services(self, *names: str) -> tuple[Fiber, ...]:
         """Recheck dynamic availability predicates; await returned Fibers to settle."""
@@ -205,13 +209,17 @@ class Context:
         from .services import _name
 
         name = _name(name)
-        label = self._isolation.get(name)
-        if label is None:
-            label = self.root._default_labels.setdefault(name, ScopeLabel())
-        return label
+        isolation = self._isolation.get(name)
+        if isolation is not None:
+            return isolation.label
+        return self.root._default_labels.setdefault(name, ScopeLabel())
 
     def isolate(self, name: str, label: ScopeLabel | None = None) -> Self:
-        """Extend with a fresh or shared identity scope for just this service."""
+        """Extend with a fresh or shared identity scope for just this service.
+
+        The new view and plugins below it never fall back to the enclosing plugin's
+        injected service, even when the label is the same as the parent's.
+        """
         from .services import _name
 
         name = _name(name)
@@ -219,12 +227,12 @@ class Context:
             raise TypeError("isolation label must be a ScopeLabel")
         child = self.extend()
         child._isolation = MappingProxyType(
-            {**self._isolation, name: label if label is not None else ScopeLabel()}
+            {**self._isolation, name: _Isolation(label if label is not None else ScopeLabel())}
         )
         return child
 
     def intercept(self, name: str, config: Mapping[str, object]) -> Self:
-        """Extend with copied service config, merged ancestor first."""
+        """Extend with copied service config that overrides injected config and ancestors."""
         from .services import _name
 
         name = _name(name)
@@ -239,8 +247,11 @@ class Context:
         from .services import _name
 
         name = _name(name)
+        injector, _ = self._services.locate(self, name)
+        injected = None if injector is None else injector.inject.get(name)
         return (
             *((_config(base),) if base is not None else ()),
+            *((injected,) if injected is not None else ()),
             *(layer[name] for layer in self._intercepts if name in layer),
             *((_config(head),) if head is not None else ()),
         )
@@ -251,7 +262,7 @@ class Context:
         base: Mapping[str, object] | None = None,
         head: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
-        """Shallow merge base, ancestor intercepts and head into a fresh dict."""
+        """Shallow merge base, injected config, ancestor intercepts and head; later wins."""
         result: dict[str, object] = {}
         for layer in self._config_layers(name, base, head):
             result.update(layer)

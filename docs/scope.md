@@ -15,6 +15,9 @@ private.provide("database", private_database)
 
 Isolate changes only database's label. Other services remain inherited. A fresh
 label hides the parent's database binding; there is no fallback across that label.
+Isolation is also a boundary for require: the view and plugins below it never fall back
+to a database that the enclosing plugin injected, even if they reuse its label. They need
+their own provider or their own inject declaration.
 Reuse a ScopeLabel to join sibling views:
 
 ```python
@@ -32,8 +35,8 @@ not strings or metadata values; default labels are created lazily on first looku
 get/provide/set and injected requirements use the calling view's label. Duplicate
 providers are rejected within a slot, not across independent labels. One Fiber
 can own several slots of the same name through different views. require checks
-loaded snapshot labels and owned slots, and stops at incompatible ancestor
-boundaries. It cannot read an old snapshot after a view changes that service label.
+owned slots and loaded snapshots, and stops where the view was isolated for that
+service. It cannot read an old snapshot after a view changes that service label.
 
 Provider activation, loss, removal and refresh_services notify only consumers
 whose requirement uses the same label. Old snapshots remain available through
@@ -47,11 +50,12 @@ all slots and children through existing structural ownership.
 ```python
 caller = root.intercept("database", {"timeout": 10})
 caller = caller.intercept("database", {"timeout": 5, "read_only": True})
-options = caller.resolve_config("database", base={"retries": 2}, head={"timeout": 1})
+options = caller.resolve_config("database")
 ```
 
-Configuration order is base, ancestor intercepts from root toward caller, then
-head. Default merging is shallow and returns a fresh dict. Entries are copied
+Injected config applies first, then intercepts from the root toward the caller; later
+values win. ctx.resolve_config also accepts `base` (lowest) and `head` (highest) layers.
+Default merging is shallow and returns a fresh dict. Entries are copied
 from string-key mappings and protected against entry mutation; nested values are
 shared by identity. Parent/sibling views remain unchanged. No schema validation
 or implicit merge of the plugin mount config occurs.
@@ -62,17 +66,22 @@ Inject mappings support copied service config:
 fiber = ctx.inject({"database": {"timeout": 5}}, consumer)
 ```
 
-They still declare a required service, and their config adds the latest layer
-on that mount's context. None adds only a requirement. Lists/tuples continue to
+They still declare a required service, and their config has the lowest priority, so any
+ctx.intercept() above or below the mount overrides it. It comes from the plugin whose
+injection admits the access: a nested plugin inherits it until it injects the service
+itself. None adds only a requirement. Lists/tuples continue to
 work. Configuration is resolved by a service operation, not passed as a replacement
 for plugin config. Unrelated services' config layers are omitted.
 
-Service.resolve_config(base=None, head=None, ctx=None) selects explicit ctx,
-otherwise current_context(), otherwise its defining ctx. It validates the caller's
-root and service label. Service.merge_config(*layers) is an overridable static
-hook; default shallow merging matches the source fallback. This hook substitutes
-for custom merge behavior. Phase 10 plugin validation does not automatically
-validate operation intercept layers.
+Before 0.3.0, injected config overrode the intercepts around the mount. To keep that
+order, set the value with ctx.intercept() inside the plugin.
+
+Service.resolve_intercept(ctx=None) selects explicit ctx, otherwise current_context(),
+otherwise its defining ctx. It validates the caller's root and service label.
+Service.merge_intercept(*values) is an overridable hook that receives the values from
+lowest to highest priority; the default is a shallow merge. resolve_config(base, head)
+and the static merge_config hook are the deprecated names; existing overrides still
+apply. Plugin validation does not automatically validate operation intercept layers.
 
 ## Execution context and ownership
 
@@ -93,7 +102,7 @@ predicates execute under the candidate consumer context. Event listeners, filter
 and terminals execute under their dispatcher context, retaining it across awaits.
 Callbacks still receive the same arguments and retain ordinary Python bindings.
 
-Service.ctx remains the defining resource owner. Its methods may use resolve_config
+Service.ctx remains the defining resource owner. Its methods may use resolve_intercept
 to apply the current caller's intercepts, but creating effects through self.ctx
 continues to assign them to the service's Fiber. Arbitrary retained service methods
 are not transparently rebound or proxied. Use explicit ctx= to resolve config
@@ -114,6 +123,6 @@ This phase provides explicit scope/config APIs. Attribute proxies, method tracin
 and shadow rebinding, Service prototype extension, automatic method injection, schema-aware
 operation config merging and internal kernel interception hooks remain future work.
 
-Phase 9 adds plugin-wide declaration decorators; their inject mappings use these
-existing per-mount intercept layers. Metadata intercept flags describe capabilities
+Phase 9 adds plugin-wide declaration decorators; their inject mappings supply the same
+per-mount service config. Metadata intercept flags describe capabilities
 and do not create configuration or event handlers.

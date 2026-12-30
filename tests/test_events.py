@@ -8,7 +8,7 @@ from typing import cast
 
 import pytest
 
-from deepseek_cordis import Context, CordisError, Effect, Service, is_bailed
+from deepseek_cordis import Context, CordisError, Effect, FiberError, Service, is_bailed
 
 
 async def resolved(value: object) -> object:
@@ -17,14 +17,10 @@ async def resolved(value: object) -> object:
     return value
 
 
-@pytest.mark.parametrize("value", [None, False])
-def test_non_bail_results(value: object) -> None:
-    assert not is_bailed(value)
-
-
-@pytest.mark.parametrize("value", [0, "", [], {}, True, 1, object()])
-def test_bail_uses_identity_not_truthiness(value: object) -> None:
+@pytest.mark.parametrize("value", [False, 0, "", [], {}, True, 1, object()])
+def test_only_none_is_not_a_bail_result(value: object) -> None:
     assert is_bailed(value)
+    assert not is_bailed(None)
 
 
 def test_root_local_bus_views_and_manual_listener_removal() -> None:
@@ -77,7 +73,7 @@ def test_duplicate_callback_registrations_have_independent_effect_identity() -> 
     assert calls == [1]
 
 
-def test_snapshot_mutation_preserves_current_listeners_and_defers_new_ones() -> None:
+def test_dispatch_skips_removed_listeners_and_defers_new_ones() -> None:
     root = Context()
     calls: list[str] = []
 
@@ -89,9 +85,9 @@ def test_snapshot_mutation_preserves_current_listeners_and_defers_new_ones() -> 
     root.once("event", first)
     second = root.on("event", lambda: calls.append("second"))
     root.emit("event")
-    assert calls == ["first", "second"]
+    assert calls == ["first"]
     root.emit("event")
-    assert calls == ["first", "second", "new"]
+    assert calls == ["first", "new"]
 
 
 def test_once_removes_before_recursive_invocation() -> None:
@@ -125,25 +121,47 @@ def test_once_throw_still_removes_listener() -> None:
         raise ValueError("once")
 
     root.once("event", callback)
-    with pytest.raises(ValueError):
+    with pytest.raises(ExceptionGroup):
         root.emit("event")
     root.emit("event")
     assert root.fiber.get_effects() == ()
 
 
-def test_emit_error_stops_following_listeners() -> None:
+def test_emit_runs_every_listener_and_groups_errors() -> None:
+    """Harness 53f3138 (Cordis #396): one failing listener does not starve its peers."""
     root = Context()
     calls: list[str] = []
-    root.on("event", lambda: calls.append("before"))
+    first, last = ValueError("first"), RuntimeError("last")
 
-    def callback() -> None:
-        raise ValueError("sync")
+    def fail(error: Exception) -> Callable[[], None]:
+        def callback() -> None:
+            calls.append(str(error))
+            raise error
 
-    root.on("event", callback)
+        return callback
+
+    root.on("orders/updated", fail(first))
+    root.on("orders/updated", lambda: calls.append("middle"))
+    root.on("orders/updated", fail(last))
+    with pytest.raises(ExceptionGroup) as caught:
+        root.emit("orders/updated")
+    assert calls == ["first", "middle", "last"]
+    assert caught.value.exceptions == (first, last)
+    assert caught.value.message == "emit event dispatch failed for 'orders/updated'"
+
+
+def test_emit_does_not_defer_process_level_exceptions() -> None:
+    root = Context()
+    calls: list[str] = []
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    root.on("event", interrupt)
     root.on("event", lambda: calls.append("after"))
-    with pytest.raises(ValueError, match="sync"):
+    with pytest.raises(KeyboardInterrupt):
         root.emit("event")
-    assert calls == ["before"]
+    assert calls == []
 
 
 @pytest.mark.parametrize("mode", ["emit", "bail"])
@@ -156,17 +174,25 @@ def test_sync_dispatch_rejects_coroutine_results_without_leaking(mode: str) -> N
         return None
 
     root.on("event", callback)
-    with pytest.raises(TypeError, match="awaitable"):
-        getattr(root, mode)("event")
+    error: BaseException
+    if mode == "emit":
+        with pytest.raises(ExceptionGroup) as grouped:
+            root.emit("event")
+        (error,) = grouped.value.exceptions
+    else:
+        with pytest.raises(TypeError) as caught:
+            root.bail("event")
+        error = caught.value
+    assert isinstance(error, TypeError)
+    assert "awaitable" in str(error)
     assert calls == []
 
 
-@pytest.mark.parametrize("value", [0, "", [], {}])
+@pytest.mark.parametrize("value", [False, 0, "", [], {}])
 def test_bail_stops_on_empty_but_meaningful_values(value: object) -> None:
     root = Context()
     calls: list[str] = []
     root.on("event", lambda: None)
-    root.on("event", lambda: False)
     root.on("event", lambda: value)
     root.on("event", lambda: calls.append("unexpected"))
     assert root.bail("event") is value
@@ -273,18 +299,56 @@ async def test_serial_order_and_bail() -> None:
         calls.append("first start")
         await asyncio.sleep(0)
         calls.append("first end")
-        return False
+        return None
 
     def second() -> object:
         calls.append("second")
-        return 0
+        return False
 
     root.on("event", first)
     root.on("event", second)
     root.on("event", lambda: calls.append("unexpected"))
-    assert await root.serial("event") == 0
+    assert await root.serial("event") is False
     assert calls == ["first start", "first end", "second"]
     await root.fiber.dispose()
+
+
+@pytest.mark.parametrize("mode", ["emit", "bail", "serial", "parallel", "waterfall"])
+@pytest.mark.asyncio
+async def test_listener_removed_during_dispatch_is_skipped(mode: str) -> None:
+    """Harness 53f3138 (Cordis #242)."""
+    root = Context()
+    calls: list[str] = []
+
+    def listener(label: str) -> Callable[..., object]:
+        def call(*args: object) -> object:
+            calls.append(label)
+            if label == "first":
+                removed()
+            next_ = args[-1] if args else None
+            return next_() if callable(next_) else None
+
+        return call
+
+    root.on("event", listener("first"))
+    removed = root.on("event", listener("removed"))
+    root.on("event", listener("last"))
+    options = {"next_": lambda: "terminal"} if mode == "waterfall" else {}
+    result = await resolved(getattr(root, mode)("event", **options))
+    assert calls == ["first", "last"]
+    assert result == ("terminal" if mode == "waterfall" else None)
+    await root.fiber.dispose()
+
+
+def test_enumerated_callbacks_honor_later_removal() -> None:
+    root = Context()
+    effect = root.on("event", lambda *args: "called")
+    bail = root.events.dispatch("bail", "event")[0]
+    waterfall = root.events.dispatch("waterfall", "event")[0]
+    assert bail() == waterfall(lambda: "continued") == "called"
+    effect()
+    assert bail() is None
+    assert waterfall(lambda: "continued") == "continued"
 
 
 @pytest.mark.asyncio
@@ -577,15 +641,16 @@ async def test_service_dependency_loss_and_start_failure_remove_listeners() -> N
 
 
 @pytest.mark.asyncio
-async def test_pending_listener_is_owned_and_disposal_removes_it() -> None:
+async def test_pending_fiber_rejects_listeners() -> None:
     root = Context()
     fiber = await root.inject(["missing"], lambda ctx, cfg: None)
-    calls: list[int] = []
-    fiber.ctx.on("event", lambda: calls.append(1))
+    for register in (fiber.ctx.on, fiber.ctx.once):
+        with pytest.raises(FiberError) as error:
+            register("event", lambda: pytest.fail("listener must not be registered"))
+        assert error.value.code == "NOT_LIVE"
     root.emit("event")
-    await fiber.dispose()
-    root.emit("event")
-    assert calls == [1]
+    assert fiber.get_effects() == ()
+    await root.fiber.dispose()
 
 
 @pytest.mark.asyncio

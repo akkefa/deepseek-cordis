@@ -85,5 +85,5 @@ Run `uv run python examples/plugin_loader.py`. See
 [ADR 0012](adr/0012-deterministic-loader.md) for evidence and adaptations.
 
 Package entry-point discovery, automatic scanning, nested configuration groups,
-include files, internal/config expressions, update/persistence, watch and hot reload
+include files, internal/config expressions, config persistence, watch and hot reload
 remain future work. This phase adds no runtime dependencies or import hooks.

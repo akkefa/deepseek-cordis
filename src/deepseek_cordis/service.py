@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 class Service:
-    """Base for service plugins mounted with Context.plugin.
+    """Base for service plugins mounted with Context.use.
 
     Subclasses declare a nonempty name and optionally override start/check.
     Constructors receive (ctx, config); custom constructors must call super.
@@ -76,6 +76,29 @@ class Service:
             and ctx.service_scope(self._binding_name) is self._binding_label
         )
 
+    def resolve_intercept(self, *, ctx: Context | None = None) -> dict[str, object]:
+        """Resolve the config that applies to a caller, given or taken from the ContextVar.
+
+        Config injected by the plugin that admits the caller applies first, then
+        intercepts from the root to the caller. Later values win.
+        """
+        return self._resolve_intercept(ctx, None, None)
+
+    def merge_intercept(self, *values: Mapping[str, object]) -> dict[str, object]:
+        """Override for service-specific merging; default is shallow, later values win."""
+        return self.merge_config(*values)
+
+    def _resolve_intercept(
+        self,
+        ctx: Context | None,
+        base: Mapping[str, object] | None,
+        head: Mapping[str, object] | None,
+    ) -> dict[str, object]:
+        caller = ctx if ctx is not None else current_context() or self.ctx
+        if not self.matches_scope(caller):
+            raise ValueError("service config caller belongs to another service scope")
+        return self.merge_intercept(*caller._config_layers(self._binding_name, base, head))
+
     def resolve_config(
         self,
         base: Mapping[str, object] | None = None,
@@ -83,15 +106,13 @@ class Service:
         *,
         ctx: Context | None = None,
     ) -> dict[str, object]:
-        """Resolve caller intercepts explicitly or from the current ContextVar."""
-        caller = ctx if ctx is not None else current_context() or self.ctx
-        if not self.matches_scope(caller):
-            raise ValueError("service config caller belongs to another service scope")
-        return self.merge_config(*caller._config_layers(self._binding_name, base, head))
+        """Deprecated: use ``resolve_intercept``; put ``base`` in ``inject``, ``head`` in
+        ``ctx.intercept()``."""
+        return self._resolve_intercept(ctx, base, head)
 
     @staticmethod
     def merge_config(*layers: Mapping[str, object]) -> dict[str, object]:
-        """Override for service-specific merging; default is shallow ancestor-first."""
+        """Deprecated: override ``merge_intercept``. Existing overrides still apply."""
         result: dict[str, object] = {}
         for layer in layers:
             result.update(layer)

@@ -215,7 +215,7 @@
       "source_title": "rejects cleanup-time registration while a restart is unloading",
       "classification": "Python-specific adaptation",
       "coverage": "ported",
-      "notes": "INACTIVE_EFFECT and root restart semantics retained through explicit effect API.",
+      "notes": "Rejection and root restart semantics retained through explicit effect API. Harness 16eec3f renamed the error code from INACTIVE_EFFECT to NOT_LIVE.",
       "python_tests": [
         "tests/test_effects.py::test_cleanup_cannot_escape_owner_unload_but_manual_cleanup_can_register"
       ]
@@ -228,11 +228,11 @@
       "source_line": 117,
       "source_title": "keeps effect registration legal while child fibers are PENDING and LOADING",
       "classification": "Python-specific adaptation",
-      "coverage": "ported",
-      "notes": "Synchronous internal/plugin publication exposes PENDING state; effects registered there and during LOADING remain owned and drain on disposal.",
+      "coverage": "partial",
+      "notes": "LOADING registration is owned and drains on disposal. Harness d6db1ae replaced the PENDING half: those effects now raise NOT_LIVE, and Python follows the newer contract.",
       "python_tests": [
-        "tests/test_effects.py::test_effects_are_legal_pending_and_loading_and_drain_after_failure",
-        "tests/test_fiber.py::test_internal_plugin_pending_and_loading_effects_are_owned"
+        "tests/test_effects.py::test_effects_are_rejected_pending_and_drain_after_loading_failure",
+        "tests/test_fiber.py::test_effects_are_rejected_pending_and_owned_while_loading"
       ]
     },
     {
@@ -258,7 +258,7 @@
       "source_title": "rolls back parent and runtime ownership when internal/plugin publication throws",
       "classification": "Python-specific adaptation",
       "coverage": "ported",
-      "notes": "Synchronous publication failures request terminal disposal and remove parent/runtime ownership before the child can activate.",
+      "notes": "Synchronous publication failures request terminal disposal and remove parent/runtime ownership before the child can activate. Since Harness 53f3138 the failure is raised inside an ExceptionGroup.",
       "python_tests": [
         "tests/test_fiber.py::test_internal_plugin_publication_failure_rolls_back_mount"
       ]
@@ -286,10 +286,10 @@
       "source_title": "makes a LOADING parent join child cleanup started before its unload snapshot",
       "classification": "Python-specific adaptation",
       "coverage": "ported",
-      "notes": "A LOADING parent and explicitly disposed child both join cleanup registered during child publication.",
+      "notes": "A LOADING parent and explicitly disposed child both join the child cleanup. It is registered on the LOADING status event, as in the newer Harness test, because d6db1ae rejects effects during publication.",
       "python_tests": [
         "tests/test_fiber.py::test_parent_disposal_joins_child_disposal_started_earlier",
-        "tests/compatibility/test_harness.py::test_loading_parent_joins_child_cleanup_started_during_publication"
+        "tests/compatibility/test_harness.py::test_loading_parent_joins_child_cleanup_started_while_child_loads"
       ]
     },
     {
@@ -300,11 +300,10 @@
       "source_line": 237,
       "source_title": "lets parent disposal during internal/plugin await the unpublished child to quiescence",
       "classification": "Python-specific adaptation",
-      "coverage": "ported",
-      "notes": "Parent disposal requested by a child publication observer drains the child's PENDING effects, skips setup and reaches terminal disposal.",
+      "coverage": "partial",
+      "notes": "Parent disposal requested by a child publication observer skips setup and reaches terminal disposal. Harness d6db1ae replaced the pending-cleanup part: a PENDING child can no longer own effects.",
       "python_tests": [
-        "tests/compatibility/test_harness.py::test_parent_disposal_joins_pending_child_cleanup_without_running_setup",
-        "tests/compatibility/test_harness.py::test_parent_disposal_during_publication_drains_pending_child"
+        "tests/compatibility/test_harness.py::test_parent_disposal_during_publication_never_activates_child"
       ]
     },
     {
@@ -552,11 +551,11 @@
       "source_line": 74,
       "source_title": "ctx.emit()",
       "classification": "Python-specific adaptation",
-      "coverage": "ported",
-      "notes": "Explicit filter_ replaces thisArg; synchronous errors stop peers. Awaitable results are deliberately rejected.",
+      "coverage": "partial",
+      "notes": "Explicit filter_ replaces thisArg and awaitable results are deliberately rejected. Harness 53f3138 replaced the direct listener error: every listener runs and errors are raised as an ExceptionGroup.",
       "python_tests": [
         "tests/test_events.py::test_explicit_filter_and_global_option_for_every_dispatch",
-        "tests/test_events.py::test_emit_error_stops_following_listeners"
+        "tests/test_events.py::test_emit_runs_every_listener_and_groups_errors"
       ]
     },
     {
@@ -583,7 +582,7 @@
       "source_title": "ctx.bail()",
       "classification": "Python-specific adaptation",
       "coverage": "ported",
-      "notes": "Explicit filter_ replaces thisArg; None/False use identity to preserve zero/empty bail results.",
+      "notes": "Explicit filter_ replaces thisArg; only None continues, so zero/empty results bail. Harness 522ee51 later made False a bail result too.",
       "python_tests": [
         "tests/test_events.py::test_explicit_filter_and_global_option_for_every_dispatch",
         "tests/test_events.py::test_bail_error_propagates_and_no_result_returns_none"
@@ -683,10 +682,12 @@
       "source_file": "packages/core/tests/fiber.spec.ts",
       "source_line": 106,
       "source_title": "update config on wrapped fiber",
-      "classification": "future work",
-      "coverage": "none",
-      "notes": "Fiber.update and internal/update are not implemented; raw/resolved config and restart are not an update port.",
-      "python_tests": []
+      "classification": "Python-specific adaptation",
+      "coverage": "ported",
+      "notes": "Each update activates the plugin again with the new config. Python returns the Fiber itself, so there is no wrapper. Overlapping and in-place updates are covered in tests/test_update.py.",
+      "python_tests": [
+        "tests/compatibility/test_upstream.py::test_each_update_reactivates_the_plugin_with_the_new_config"
+      ]
     },
     {
       "id": "upstream/invoke/functional-service",

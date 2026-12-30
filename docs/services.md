@@ -13,14 +13,15 @@ fiber = await root.inject(["database"], consumer)
 Functions, callable objects, apply objects and constructor classes may declare
 inject as a list/tuple of names or a name-to-None mapping. Context.inject is a
 convenience mount with the same callback `(ctx, config)` signature. Requirements
-are copied, deduplicated in order and exposed as fiber.inject. Mapping values add copied per-mount intercept configuration in Phase 8; None adds
-only a requirement.
+are copied, deduplicated in order and exposed as fiber.inject. Mapping values add copied
+per-mount service config, which ctx.intercept() can override; None adds only a requirement.
 
 When any requirement is unavailable, awaiting the Fiber settles PENDING without
 running setup. Awaiting does not wait for future availability. Provider activation
 schedules setup. Loss unloads the consumer; restoration runs it again with the
-original config and a new binding snapshot. Disposal is terminal, so a disposed
-pending consumer never starts later. Restart rechecks current requirements.
+latest raw config and a new binding snapshot. Disposal is terminal, so a disposed
+pending consumer never starts later. Restart rechecks current requirements. A FAILED
+consumer ignores dependency changes until fiber.update() retries it.
 
 ```python
 def consumer(ctx, config):
@@ -32,19 +33,19 @@ def consumer(ctx, config):
 an Effect. Calling the handle requests removal; await its result when non-None.
 Removal is also automatic on owner unload, setup failure or parent disposal.
 Duplicate names in one service label raise DUPLICATE_SERVICE and preserve the first
-binding. Names must be nonempty strings. A synchronous root can provide without
-an event loop, but asynchronous removal and plugin mounting require one.
+binding. Names must be nonempty strings; use `:` to group related names, such as
+`remote:goals`. A synchronous root can provide without an event loop, but asynchronous
+removal and plugin mounting require one. Providing needs a LOADING or ACTIVE owner.
 
-A provider is visible to consumers only while ACTIVE. Values registered during
-setup remain hidden until it completes. Leaving ACTIVE notifies dependents even
-before registration cleanup runs. Removal waits for affected consumer lifecycle
-work before releasing the provider's snapshot entry; parent ownership continues
-joining resources already unloading. Independent cleanups still run concurrently.
-Service removal does not impose global ordering on arbitrary provider cleanup.
+A provider is ready only while ACTIVE. Values registered during setup remain hidden
+until it completes. A disposal observer can still read an ACTIVE provider during
+`internal/plugin`; leaving ACTIVE then notifies dependents before cleanup runs.
+The provider waits for consumers to finish their tasks and cleanup before releasing
+its own resources. Independent cleanup callbacks still run concurrently.
 
 `get(name, strict=True)` returns the current ACTIVE provider's value or None.
 It bypasses injection requirements, matching Cordis's explicit get. With strict
-False it can inspect a pending/loading/unloading binding until removal runs.
+False it can inspect a loading or unloading binding until removal runs.
 Availability predicates affect dependency loading, not get. Missing and provided
 None both return None; inject/require distinguish them through binding presence.
 
@@ -66,24 +67,29 @@ availability. False results or logged exceptions leave consumers pending. Use
 `ctx.refresh_services("database")` after changing predicate state and await the
 returned Fibers to settle. Async predicates are unsupported. A provider's wait
 settles its own lifecycle; await downstream consumers separately after publication.
-Removal of an old binding joins all affected lifecycle work, including restoration
-that was requested while their old cleanup was still in flight.
+Removing a binding waits for consumers to release that generation. It does not wait
+for a later activation using a replacement.
 
-Every registration has a generation identity. This deliberately strengthens
-Cordis's provider-uid epochs: a same-owner replacement during async startup must
-invalidate the old snapshot. Structural ancestors/current execution owners are
-excluded from removal's dependency joins because they already own the cleanup;
-joining them would wait for that same removal. Declared dependency cycles with
-no available seed bindings remain pending; the runtime does not solve cycles automatically.
+Every registration has a generation identity. Even when the same Fiber provides a
+replacement, the old generation stays owned until its consumers drain. New lookups
+use the replacement; old consumers keep their snapshot.
+
+A consumer may request withdrawal without waiting for it. Awaiting withdrawal from
+setup, cleanup or a task that must finish before the service can be released raises
+`CordisError("REENTRANT_AWAIT")`. The withdrawal continues. This includes indirect
+dependencies and registrations collected by another effect. Only structural ancestors
+and the provider itself are excluded from the dependent drain. Declared dependency
+cycles with no available seed bindings remain pending. See [ADR 0022](adr/0022-lifecycle-waits.md).
 
 See [Service classes](service.md) for the convenience base and [scope](scope.md)
 for isolation/intercept configuration.
-Attribute service lookup, accessors/mixins, traceable methods and internal events remain
-future work. Root Fiber disposal restarts its lifecycle; it is not terminal
+Attribute service lookup, accessors/mixins, traceable methods and internal/service events
+remain future work. Root Fiber disposal restarts its lifecycle; it is not terminal
 Context shutdown. Loop-bound service mutations cannot move to another loop.
 
-require checks binding labels while walking ancestors, so changing a view's
-isolation cannot read a snapshot from its prior label. Owned bindings are tracked
+require stops walking ancestors where the view was isolated for that service, so changing a
+view's isolation cannot read an injected snapshot from outside it, even with the same
+label. Owned bindings are tracked
 by slot separately from dependency snapshots, allowing one Fiber to provide the
 same name in multiple labels. Scoped removal retains each owned entry through
 its matching consumers' teardown. refresh_services affects only the caller's labels.

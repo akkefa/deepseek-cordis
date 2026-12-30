@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.3.0
+
+Follows DeepSeek Harness `c66d095` (vendored Cordis 4.3.1-alpha.1). See
+the [upstream audit](docs/upstream-audit-2026-12-30.md),
+[ADR 0021](docs/adr/0021-harness-4-3-contracts.md) and
+[ADR 0022](docs/adr/0022-lifecycle-waits.md).
+
+Breaking changes:
+
+- **Config given in `inject` no longer overrides `ctx.intercept()`.** It now has the lowest
+  priority. This changes results without raising an error, so check it first.
+- `emit` calls every listener, then raises an `ExceptionGroup`. It used to stop at the first
+  error and raise it directly. A failing `internal/plugin` listener reaches `ctx.use()` the
+  same way.
+- `bail` and `serial` stop at `False`. Only `None` continues.
+- A listener removed during a dispatch is skipped if its turn has not come.
+- Effects, listeners, services and child plugins need a LOADING or ACTIVE Fiber. Registering
+  them on a PENDING or FAILED Fiber raises `FiberError("NOT_LIVE")`.
+- `restart()` and returning dependencies no longer retry a FAILED Fiber. Only `update()` does.
+- The `INACTIVE_EFFECT` code is replaced by `NOT_LIVE` and `DISPOSED`. `fiber.assert_active()`
+  now also fails while a Fiber is PENDING, FAILED or UNLOADING.
+- A view made with `ctx.isolate()` no longer sees the enclosing plugin's injected service when
+  it reuses the same label.
+
+Migration:
+
+| If your code | Change it to |
+|---|---|
+| Overrides an outer `ctx.intercept()` through `inject` config | Call `ctx.intercept()` inside the plugin |
+| Catches a listener's error around `emit` | Catch `ExceptionGroup`, or use `except*` |
+| Returns `False` from a bail or serial listener to continue | Return `None` |
+| Registers effects from an `internal/plugin` listener | Use `internal/status` and wait for LOADING |
+| Calls `restart()` to retry a failed plugin | Call `update(fiber.raw_config)` |
+| Checks for `INACTIVE_EFFECT` | Check for `NOT_LIVE` when registering, `DISPOSED` when restarting |
+
+Additions:
+
+- `Fiber.update()` changes config. A loaded Fiber validates first, publishes `internal/commit`,
+  lets `internal/update` listeners apply the change in place, and otherwise restarts.
+  PENDING and FAILED Fibers validate when they next load.
+- `Fiber.task()` runs background work that finishes before cleanup, and `Fiber.signal` tells
+  it when unloading starts. `AbortSignal` callbacks are synchronous. Background task errors
+  are logged and still reach callers awaiting the task.
+- `ctx.use()`, `Fiber.id`, `Fiber.is_live`, `Fiber.is_ready`, `Fiber.is_disposed`,
+  `Fiber.assert_live()`, `FiberError`, `Service.resolve_intercept()` and
+  `Service.merge_intercept()`.
+- New example `examples/background_task.py`.
+
+Deprecated, still working and without a runtime warning: `ctx.plugin()`, `Fiber.uid`,
+`Fiber.assert_active()`, `Service.resolve_config()` and `Service.merge_config()`.
+
+Fixes:
+
+- A status listener can request a restart, update or disposal without losing or duplicating
+  the transition. Errors and `CancelledError` from status or abort callbacks are logged
+  without stranding teardown.
+- Restarts preserve validation during `internal/status` and drain the previous activation
+  even when requested immediately after mounting. Eager task factories are supported.
+- Failed generator plugins stop their tasks before running the cleanup callbacks they yielded.
+- Parents join child cleanup even when a child requested the restart. A replaced service
+  stays available to its existing consumers through their task and cleanup drain.
+- Cyclic lifecycle and service withdrawal waits raise `REENTRANT_AWAIT` without cancelling
+  cleanup. Background watchers no longer inherit a finished setup's wait restrictions.
+
 ## 0.2.0
 
 Breaking changes:

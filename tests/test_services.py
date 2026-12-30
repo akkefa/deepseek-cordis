@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from deepseek_cordis import Context, CordisError, Effect, Fiber, FiberState
+from deepseek_cordis import Context, CordisError, Effect, Fiber, FiberError, FiberState
 
 
 def assert_state(fiber: Fiber, state: FiberState) -> None:
@@ -384,9 +384,9 @@ async def test_restart_missing_requirements_stays_pending() -> None:
 
 
 @pytest.mark.asyncio
-async def test_failed_consumer_can_retry_on_dependency_notification() -> None:
+async def test_failed_consumer_ignores_dependency_changes_until_update() -> None:
     root = Context()
-    root.provide("database", object())
+    service = root.provide("database", object())
     calls: list[int] = []
 
     def consumer(ctx: Context, config: object) -> None:
@@ -398,7 +398,13 @@ async def test_failed_consumer_can_retry_on_dependency_notification() -> None:
     with pytest.raises(ValueError):
         await fiber
     root.refresh_services("database")
-    await fiber
+    await remove(service)
+    root.provide("database", object())
+    with pytest.raises(ValueError):
+        await fiber
+    assert_state(fiber, FiberState.FAILED)
+    assert calls == [1]
+    await fiber.update(None)
     assert_state(fiber, FiberState.ACTIVE)
     assert calls == [1, 1]
     await root.fiber.dispose()
@@ -603,14 +609,14 @@ def test_service_mutations_reject_different_event_loops() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pending_owned_service_stays_hidden_and_disposal_drains_it() -> None:
+async def test_pending_fiber_cannot_provide_services() -> None:
     root = Context()
     fiber = await root.inject(["missing"], lambda ctx, cfg: None)
-    fiber.ctx.provide("database", "value")
-    assert root.get("database") is None
-    assert root.get("database", False) == "value"
-    await fiber.dispose()
+    with pytest.raises(FiberError) as error:
+        fiber.ctx.provide("database", "value")
+    assert error.value.code == "NOT_LIVE"
     assert root.get("database", False) is None
+    await root.fiber.dispose()
 
 
 @pytest.mark.asyncio

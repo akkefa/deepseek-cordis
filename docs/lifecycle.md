@@ -1,9 +1,10 @@
 # Fiber lifecycle
 
-Fibers own plugin setup, reversible effects and nested mounts. Context.plugin
+Fibers own plugin setup, reversible effects and nested mounts. Context.use
 is the normal mounting API; direct Fiber construction remains a low-level option.
-See the [effect engine](effects.md). The reference remains Harness
-639ed015397290b3745d163aafe02ffee4aa3f84, fiber.ts and its local lifecycle patches.
+See the [effect engine](effects.md). The reference is `fiber.ts` in Harness, with its
+local lifecycle patches, at the "Ported through" commit in
+[upstream sync](upstream-sync.md).
 
 ```python
 import asyncio
@@ -35,19 +36,26 @@ asyncio.run(main())
 | Fiber(parent, setup, config=None, name=None) | Low-level eager mount on running loop; callback receives ctx/config |
 | fiber.ctx | New owning Context under parent; its ordinary extensions share this Fiber |
 | fiber.parent | Mounting Context |
-| fiber.uid | Root 0; child uid per root; None once child disposal requested |
+| fiber.id | Root 0; child number per root; kept across restarts and after disposal |
 | fiber.state | Read-only six-state enum with Harness numeric values |
+| fiber.is_live | LOADING or ACTIVE: accepts effects, listeners, tasks and child plugins |
+| fiber.is_ready | ACTIVE: provides its services |
+| fiber.is_disposed | Permanent disposal was requested; a loading Fiber stays live until it unloads |
+| fiber.assert_live() | Raise `FiberError("NOT_LIVE")` unless the Fiber is live |
+| fiber.uid, fiber.assert_active() | Deprecated. uid is id, or None once disposed; assert_active is assert_live |
 | fiber.config | Latest resolved config; raw input until first successful validation |
 | fiber.raw_config | Retained caller input by identity; assignment affects the next activation without reloading and stays legal after disposal |
-| fiber.effective_config | Resolved object published by the latest successful activation |
+| fiber.effective_config | Resolved object of the latest activation, or of a later update applied in place |
 | fiber.resolve_config(candidate) | Resolve and validate without publishing or replacing retained input |
-| fiber.assert_active() | Raise `INACTIVE_EFFECT` after terminal disposal |
+| fiber.update(config, *, no_save=False) | Request new config; the only way to retry a FAILED Fiber |
+| fiber.task(callback) | Run background work that delays cleanup until it settles; returns an asyncio.Task |
+| fiber.signal | AbortSignal of the current activation; already aborted when not live |
 | fiber.inject | Mutable ordered dependency map; publication observers may extend it before activation |
 | fiber.entry | Loader entry associated before publication, inherited by nested plugins |
-| fiber.error | Retained setup failure; cleared after successful activation |
+| fiber.error | Retained setup failure; only update() clears it |
 | fiber.cleanup_errors | Immutable snapshot of contained cleanup failures over lifetime |
 | await fiber / fiber.wait() | Settle current transitions; return Fiber or raise setup failure |
-| fiber.restart() | Immediately request unload/reload; return the same awaitable Fiber |
+| fiber.restart() | Immediately request unload/reload; return the same awaitable Fiber; no effect on a FAILED Fiber |
 | fiber.dispose() | Immediately request disposal; returned awaitable joins teardown |
 | fiber.add_cleanup(callback) | Minimal owned callback registration; no manual disposer returned |
 
@@ -56,15 +64,14 @@ composed effect results. It is registered as a labeled effect and uses the share
 effect runner. Registry mounts normalize plugin forms and activate from required
 service bindings. Direct Fiber construction has no plugin declaration/validator.
 Registry mounts publish `internal/plugin` while still PENDING, before their first
-service refresh, and publish it again after clearing uid during disposal. State
-changes publish `internal/status(fiber, old_state)`. Disposal contains publication
-observer failures so peer notification and ownership cleanup continue.
+service refresh, and again when disposal starts. During the second notification
+`is_disposed` is already true, but an ACTIVE provider remains ready until it enters
+UNLOADING. State changes publish `internal/status(fiber, old_state)`. Status
+observers can request a restart, update or disposal. Their exceptions, including
+`asyncio.CancelledError`, are logged and do not interrupt teardown.
 
-Intercept configuration is collected from `fiber.inject` after creation
-publication, so an observer that adds `fiber.inject[name] = {...}` also adds that
-caller intercept. Harness builds intercepts from the declared dependencies before
-publication, so observer-added entries there resolve the service without intercept
-configuration.
+An observer that adds `fiber.inject[name] = {...}` while the Fiber is PENDING adds both
+the requirement and its service config, as in Harness.
 
 ## Transitions
 
@@ -77,25 +84,82 @@ stateDiagram-v2
     UNLOADING --> PENDING: unavailable epoch
     UNLOADING --> FAILED: retained setup error
     UNLOADING --> LOADING: available epoch
-    UNLOADING --> DISPOSED: child uid cleared
+    UNLOADING --> DISPOSED: disposal
+    FAILED --> LOADING: update
+    PENDING --> DISPOSED: disposal
+    FAILED --> DISPOSED: disposal
 ```
 
-A private _set_epoch accepts a provider-uid tuple or None. It lets tests exercise
-lifecycle inputs before services exist; it is not public dependency injection.
-Same-epoch refresh is ignored. A provider identity change requests reload.
-Changes during setup wait for setup, then compare the latest epoch to the run's
-captured epoch. A change back to that same epoch can preserve the activation.
-Restoration during teardown waits for teardown before the next load.
+A PENDING or FAILED Fiber owns nothing, so its disposal skips UNLOADING.
+
+Each activation captures its required bindings and restart revision **before** it
+publishes LOADING. Together these identify the activation's epoch. A service refresh
+with the same epoch does nothing. A change during setup waits for setup to finish;
+returning to the same epoch can preserve the activation. An explicit restart always
+changes the revision. Even a restart requested immediately after `ctx.use()` drains
+any effects and tasks already registered for that first activation.
 
 A pending Fiber is already settled: awaiting it does not wait for future
 providers. Setup/config is not run for an unavailable epoch or a child disposed
 before the first checkpoint. Failure sets FAILED after rollback; wait rethrows
-its error. Like the pinned Harness, an available epoch can retry a failed Fiber,
-and explicit restart can also retry when its dependency epoch is available.
-Upstream Cordis and Harness `ce7073d` (vendored Cordis 4.0.6-alpha.1) latch
-failures instead: their restart and dependency changes are ignored until
-`update()` clears the error. Python keeps the retrying behavior because it has
-no `Fiber.update()` to provide that recovery path.
+its error. As in Harness, restart and dependency changes are then ignored until
+`update()` clears the error. Cordis 4.0.0-rc.16 differs: its restart retries a failed
+Fiber.
+
+## Updating configuration
+
+`fiber.update(config)` requests new raw config immediately and returns an awaitable
+that joins the result. When the Fiber has an activation target, including during
+LOADING and a restart with available dependencies, the steps are:
+
+1. The candidate is resolved and validated. An invalid one raises here and changes nothing.
+2. `internal/commit(fiber, config)` is published, unless `no_save=True`.
+3. `internal/update(fiber, resolved, next_)` listeners run. If none of them keeps the
+   plugin running by returning without calling `next_()`, the Fiber restarts.
+
+Without an activation target (PENDING, FAILED or unloading after dependency loss),
+the Fiber skips steps 1 and 3. It retains the new input and validates it when it
+next loads. `internal/commit` can therefore receive unvalidated input in this case.
+
+When several restarts overlap, the next activation uses the latest config, and
+callers awaiting those restarts settle with that result. An in-place update is published to `config` and
+`effective_config` after its listeners finish, unless a restart, disposal or newer config
+overtook it. Dropping the awaitable is safe: listeners still run and their errors are logged.
+
+```python
+def plugin(ctx, config):
+    def apply(fiber, config, next_):
+        if config["port"] == fiber.config["port"]:
+            return None  # Applied in place.
+        return next_()  # Restart.
+
+    ctx.on("internal/update", apply)
+```
+
+## Background tasks
+
+`fiber.task(callback)` calls the callback now, in the Fiber's context, and returns an
+`asyncio.Task` for its result. Unloading waits for these tasks before it releases effects,
+children and required services. It never cancels them, so long-running work should watch
+`fiber.signal`:
+
+- `signal.aborted` is True as soon as unloading starts, before `internal/status`.
+- `await signal.wait()` returns when unloading starts.
+- `signal.add_callback(callback)` calls back at that moment; for example, pass `task.cancel`.
+  A late registration runs immediately. Callbacks must be synchronous and must not restart,
+  update or dispose the Fiber. Exceptions, including `CancelledError`, are logged; the
+  remaining callbacks still run. Use `signal.remove_callback(callback)` to unregister.
+
+A signal and its tasks belong to one activation. An in-place update keeps them; a restart
+gets a new signal. A synchronous callback error escapes `task()` immediately. A failure
+of the returned task is logged and still raised by `await task`. Cancellation counts
+as settlement and is not logged as a failure.
+
+A task may await its own Fiber's activation. Do not make setup await that same task.
+If a task needs to stop its owner, a parent or a direct or indirect provider, request
+disposal without awaiting it. Awaiting a teardown that depends on the task raises
+`CordisError` with code `REENTRANT_AWAIT`. This also applies to withdrawal of a required
+service via its registration handle. The request still takes effect.
 
 ## Ownership and teardown
 
@@ -104,9 +168,11 @@ Ordinary extend views inherit root/owner/Fiber. A child mount creates a fresh
 context which owns itself and binds the child Fiber; children mounted below
 that context are registered in its Fiber before any setup can execute.
 
-add_cleanup is legal while PENDING, LOADING, ACTIVE and FAILED. Registration is
-rejected during UNLOADING or after child disposal. Setup-returned cleanup is
-retained even if disposal was requested while setup was awaiting.
+`add_cleanup` is legal only while LOADING or ACTIVE. Cleanup returned by setup is
+retained even if disposal was requested while setup was awaiting. Unloading first
+drains consumers of the Fiber's services, then its own tasks, then its effects and
+child mounts. That order also applies to callbacks yielded by a failed plugin.
+The Fiber releases its own required service snapshot last.
 
 Teardown snapshots callbacks in reverse registration order and awaits them
 concurrently; completion order is not globally LIFO. Each callback error is
@@ -117,7 +183,7 @@ runs its cleanup twice. This joined repeated await is a deliberate Python API
 adaptation from Harness's single-shot public effect disposer.
 
 Root fiber.dispose retains restart semantics: it drains registered callbacks
-and children and returns ACTIVE with uid 0. It is not a terminal runtime close.
+and children and returns ACTIVE with id 0. It is not a terminal runtime close.
 There is no Context.dispose yet; terminal shutdown must be a later deliberate
 API decision. Child disposal is terminal and does not raise prior setup failures;
 await fiber continues to surface them, as the source retains that diagnostic.
@@ -137,33 +203,22 @@ that raises CancelledError is a retained setup failure and triggers rollback.
 Setup tasks are not forcibly cancelled on dependency loss or disposal, matching
 the source's wait-for-setup behavior; a callback that never settles blocks drain.
 
-Python async callbacks begin in scheduled tasks after a checkpoint, rather than
-JavaScript's synchronous prefix of an async function. This timing difference is
-intentional. No promise wrapper mutates a second Fiber identity.
+The lifecycle driver yields before loading or unloading, including under Python 3.12+'s
+`asyncio.eager_task_factory`. This lets a task callback request disposal before the
+callback returns, without letting cleanup run before the task has been registered.
 
-A private contextvars execution path detects awaiting your own or an ancestor's
-in-flight lifecycle from setup/cleanup and raises CordisError(REENTRANT_AWAIT).
-The disposal request still takes effect. This prevents an unavoidable cycle:
-cleanup cannot finish until dispose finishes, while dispose is waiting for that
-cleanup. Request `ctx.fiber.dispose()` without awaiting inside setup if the
-outer owner is responsible for waiting. External waiters may join safely.
-This contextvar tracks lifecycle execution only; full effect/proxy tracing is
-still deferred.
+The wait guard follows ownership, committed service dependencies and outstanding
+lifecycle waits. It rejects the wait that would close a cycle, not the owner's duty
+to finish cleanup. A watcher started with `asyncio.create_task()` no longer counts as
+part of setup after setup returns. Such watchers still need explicit cleanup. The
+guard cannot detect arbitrary application-level waits on events or locks. See
+[ADR 0022](adr/0022-lifecycle-waits.md).
 
 ## Test evidence and limits
 
-30 Fiber cases cover root/owner identity, sync/async setup and cleanup, pending
-settlement, pre-checkpoint invalidation, rollback, failure recovery, invalid
-returns, reverse-start concurrent cleanup and error containment, double-disposal
-joining, parent/child races, provider epoch changes, reentrancy, waiter and setup
-cancellation, registration rejection, root restart, loop binding, and no
-remaining lifecycle Tasks after a complete drain. Together with previous tests,
-55 cases pass on Python 3.11.15. TypeScript suites were inspected, not executed.
-
-At Phase 2, reactive service visibility, isolation, config validation, background
-task ownership, publication observers and registry identity were not implemented.
-Later phase sections below describe the subsequent additions. Effect setup barriers, nested generators and async cleanup joining now have
-Phase 3 tests; see effects.md for their contracts and deviations.
+See [lifecycle regressions](../tests/test_lifecycle_edges.py), [tasks](../tests/test_tasks.py)
+and [updates](../tests/test_update.py) for executable examples. The
+[compatibility matrix](compatibility.md) records current test counts and limits.
 
 ## Reactive dependencies (Phase 5)
 
@@ -178,6 +233,6 @@ mounts remain the low-level API without declarations or registry notifications.
 ## Configuration validation (Phase 10)
 
 Validation runs after the loading checkpoint and dependency snapshot, before
-setup. Failure uses existing FAILED/error/draining behavior; restart validates raw
-input again. A disposed or stale activation never enters setup. Direct low-level
+setup. Failure uses existing FAILED/error/draining behavior; restart and update
+validate raw input again. A disposed or stale activation never enters setup. Direct low-level
 Fibers have no validator. Read [config.md](config.md) for the protocol and boundaries.

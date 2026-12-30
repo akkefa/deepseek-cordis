@@ -5,10 +5,11 @@ effects and events. Python 3.11+; no runtime dependencies.
 
 PyPI distribution: `deepseek-cordis`. Python import: `deepseek_cordis`.
 
-Version 0.1.0 is an alpha API. deepseek-cordis adapts the ownership model of the vendored
-Cordis 4.0.4 runtime used by DeepSeek Harness at commit
-`639ed015397290b3745d163aafe02ffee4aa3f84`. It is an independent implementation,
-not the Harness application or an affiliated Cordis/DeepSeek product.
+The API is alpha. deepseek-cordis adapts the ownership model of the Cordis runtime
+vendored in DeepSeek Harness;
+[upstream sync](https://github.com/akkefa/deepseek-cordis/blob/main/docs/upstream-sync.md)
+names the version it matches. It is an independent implementation, not the Harness
+application or an affiliated Cordis/DeepSeek product.
 
 ## First plugin
 
@@ -24,7 +25,7 @@ def greeter(ctx: Context, config: object) -> object:
 
 async def main() -> None:
     root = Context()
-    fiber = await root.plugin(greeter)
+    fiber = await root.use(greeter)
     root.emit("hello", "Cordis")
     await fiber.dispose()
 
@@ -42,12 +43,13 @@ share an owner unless a new plugin is mounted.
 - Sync/async setup, owned cleanup, generator effects and nested plugin lifetimes.
 - Scoped service bindings, reactive injection, caller intercept options and Service classes.
 - Owned events with emit, parallel, serial, bail and waterfall dispatch.
+- Background tasks that finish before cleanup, abort signals and config updates.
 - Explicit plugin metadata, synchronous config validation and deterministic loader batches.
 - Typed package with a py.typed marker.
 
 Compatibility is partial. Transparent method/property proxies, method injection,
-LoggerService exporters, kernel publication hooks, Fiber.update and advanced loader
-configuration/HMR remain unimplemented. Passing Python tests does not establish full
+LoggerService exporters, some kernel hooks and advanced loader configuration/HMR
+remain unimplemented. Passing Python tests does not establish full
 Cordis or live DeepSeek Harness compatibility. There are no schema adapter extras.
 
 ## Documentation

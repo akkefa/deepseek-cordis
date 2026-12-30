@@ -19,9 +19,10 @@ services, credentials or network are required.
 | 11 | `uv run python examples/basic_plugin.py` | Two mounts share identity but dispose independently |
 | 12 | `uv run python examples/basic_fiber.py` | Low-level Fiber start, restart and terminal child disposal |
 | 13 | `uv run python examples/scoped_services.py` | Separate database slots and explicit caller/event scope |
-| 14 | `uv run python examples/plugin_metadata.py` | Identity-preserving declarations and per-mount intercept options |
+| 14 | `uv run python examples/plugin_metadata.py` | Identity-preserving declarations and per-mount service config |
 | 15 | `uv run python examples/config_validation.py` | Defaults, restart, then an intentionally rejected port with a structured error |
 | 16 | `uv run python examples/plugin_loader.py` | Worker listed before database; disabled row never imports; batch cleanup |
+| 17 | `uv run python examples/background_task.py` | Config changes without a restart; the last batch is saved before the connection closes |
 
 config_validation.py intentionally logs and catches a ValidationError for port -1;
 that error output is part of the example. loader_plugins.py supplies importable

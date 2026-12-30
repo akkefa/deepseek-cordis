@@ -18,7 +18,7 @@ class Database(Service):
 
 async def main() -> None:
     root = Context()
-    fiber = await root.plugin(Database, "connection")
+    fiber = await root.use(Database, "connection")
     database = root.get("database")
     assert isinstance(database, Database)
     print(database.query("select example"))

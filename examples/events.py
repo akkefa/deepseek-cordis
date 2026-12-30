@@ -23,7 +23,7 @@ def plugin(ctx: Context, config: object) -> None:
 
 async def main() -> None:
     root = Context()
-    fiber = await root.plugin(plugin)
+    fiber = await root.use(plugin)
     root.emit("notice", "hello")
     root.emit("notice", "already consumed")
     result = root.waterfall("calculate", 1, next_=lambda: 2)

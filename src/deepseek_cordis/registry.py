@@ -5,11 +5,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Iterator
-from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 from .config import _resolve_validator
-from .fiber import Fiber, FiberState, Setup
+from .fiber import Fiber, Setup
 from .metadata import PluginMeta, _inspect_meta, _resolve_callback
 
 if TYPE_CHECKING:
@@ -45,7 +44,7 @@ class PluginRuntime:
 class Registry:
     """One registry per root, shared by context views and mounted children.
 
-    Context.plugin is the scoped mounting API. Registry.mount takes its parent
+    Context.use is the scoped mounting API. Registry.mount takes its parent
     explicitly; get/has/delete accept the original plugin shape.
     """
 
@@ -106,7 +105,7 @@ class Registry:
             raise ValueError("mounting context belongs to another root")
         # All fallible validation precedes registry mutation.
         loop = asyncio.get_running_loop()
-        parent.fiber._assert_registration()
+        parent.fiber.assert_live()
         parent.fiber._bind_loop(loop)
         meta = _inspect_meta(plugin, callback)
         inject = meta.inject
@@ -137,15 +136,7 @@ class Registry:
             except BaseException:
                 fiber.dispose()
                 raise
-            if fiber.uid is not None and parent.fiber.state is not FiberState.UNLOADING:
-                intercepts = {
-                    name: config for name, config in fiber.inject.items() if config is not None
-                }
-                if intercepts:
-                    fiber.ctx._intercepts = (
-                        *fiber.ctx._intercepts,
-                        MappingProxyType(intercepts),
-                    )
+            if not fiber.is_disposed and parent.fiber.is_live:
                 parent._services.refresh(fiber)
             return fiber
         except BaseException:

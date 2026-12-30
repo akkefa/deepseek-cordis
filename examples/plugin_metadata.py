@@ -19,9 +19,9 @@ def consumer(ctx: Context, config: object) -> None:
 
 async def main() -> None:
     root = Context()
-    provider = await root.plugin(Database)
-    first = await root.plugin(consumer)
-    second = await root.plugin(
+    provider = await root.use(Database)
+    first = await root.use(consumer)
+    second = await root.use(
         PluginSpec(
             consumer, PluginMeta(name="configured consumer", inject={"database": {"timeout": 5}})
         )

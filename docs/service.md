@@ -15,7 +15,7 @@ class Database(Service):
         return self.ctx.effect(lambda: lambda: print("release owned resource"))
 
 
-fiber = await ctx.plugin(Database, config)
+fiber = await ctx.use(Database, config)
 database = ctx.get("database")
 ```
 
@@ -58,7 +58,7 @@ references to old instances are not invalidated or wrapped.
 
 Direct `Database(ctx, config)` construction also registers synchronously, but it
 does not call start. On an ACTIVE root, the binding is immediately available to
-consumers. Use ctx.plugin for async initialization and automatic full lifecycle
+consumers. Use ctx.use for async initialization and automatic full lifecycle
 coordination. Direct construction requires no loop until async removal or other
 loop-bound work occurs. Name collisions reject the new registration and preserve
 the original binding. Two mounts of one class share a plugin runtime but cannot
@@ -73,7 +73,7 @@ Service is a convenience base, not an abstract resource manager: there is no
 implicit close/stop/destructor hook. Owned effects supply cleanup. Caller-context
 tracing, prototype extension helpers, automatic method injection and attribute
 service lookup remain future work. Explicit scope support includes label isolation,
-matches_scope and resolve_config; see [scope](scope.md). The defining context remains
+matches_scope, resolve_intercept and merge_intercept; see [scope](scope.md). The defining context remains
 unchanged when resolving caller configuration. See services.md for reactive teardown.
 
 ## Metadata declarations (Phase 9)
@@ -86,4 +86,5 @@ class still registers one service. See [metadata.md](metadata.md).
 
 Phase 10 validates plugin config before construction/start when Config or
 PluginMeta.config declares a validator. Service.config retains that resolved value
-by identity. This is separate from operation intercept merging. See [config.md](config.md).
+by identity, also after an update that an internal/update listener applied in place;
+that listener has to update the instance itself. This is separate from operation intercept merging. See [config.md](config.md).

@@ -1,10 +1,9 @@
 # Packaging deepseek-cordis
 
-Phase 14 prepares `0.1.0` as an alpha package. Subsequent publisher setup
-selects `deepseek-cordis` as its PyPI distribution name, with `deepseek_cordis` imports. The Context/Fiber, plugin,
-service, event, config and loader APIs form a tested, coherent starting point.
-Cordis/Harness compatibility remains partial; see [compatibility.md](compatibility.md).
-The artifacts are prepared locally and have not been published.
+The PyPI distribution is `deepseek-cordis`; the Python import is `deepseek_cordis`.
+The API is alpha. Cordis/Harness compatibility remains partial; see
+[compatibility.md](compatibility.md).
+Tagged releases are published to PyPI; see [publishing.md](publishing.md).
 
 ## Metadata and archive contents
 
@@ -28,51 +27,56 @@ expression and license-file fields used here.
 
 ## Build and validate
 
-From the repository root:
+From the repository root, use the version declared in `pyproject.toml` and a fresh
+output directory so older distributions cannot be checked by mistake:
 
 ```sh
 uv sync --locked --group packaging
-uv run --locked --group packaging pytest
+uv run --locked --group packaging pytest -W error
 uv run --locked --group packaging ruff check .
 uv run --locked --group packaging ruff format --check .
-uv run --locked --group packaging mypy src tests examples scripts
-uv build
-uv run --locked --group packaging python scripts/check_distribution.py \
-  dist/deepseek_cordis-0.1.0-py3-none-any.whl dist/deepseek_cordis-0.1.0.tar.gz
-uv run --locked --group packaging twine check --strict \
-  dist/deepseek_cordis-0.1.0-py3-none-any.whl dist/deepseek_cordis-0.1.0.tar.gz
+uv run --locked --group packaging mypy --python-version 3.11 src tests examples scripts
+
+version="$(uv version --short)"
+artifacts="$(mktemp -d)"
+uv build --out-dir "$artifacts"
+wheel="$artifacts/deepseek_cordis-$version-py3-none-any.whl"
+sdist="$artifacts/deepseek_cordis-$version.tar.gz"
+uv run --locked --group packaging python scripts/check_distribution.py "$wheel" "$sdist"
+uv run --locked --group packaging twine check --strict "$wheel" "$sdist"
 ```
 
 The standard-library distribution checker compares archive contents with the
 checkout, checks metadata and license payloads, verifies every wheel RECORD hash
 and size, rejects unexpected files, and prints artifact SHA-256 hashes.
 Twine independently validates metadata and the package-index description.
-Select the exact versioned pair; older files in `dist/` are not release inputs.
 
 ## Verify the installed wheel
 
-Use a new environment without development tools or dependencies. Substitute
-absolute paths for the wheel, environment, and checker below:
+In the same shell, use the wheel from the previous step and a clean environment
+for each supported Python version. Run the checker outside the checkout:
 
 ```sh
-uv venv --no-project --python 3.11 /tmp/deepseek_cordis-wheel-311
-uv pip install --no-deps --python /tmp/deepseek_cordis-wheel-311/bin/python \
-  /absolute/path/to/deepseek-cordis/dist/deepseek_cordis-0.1.0-py3-none-any.whl
-cd /tmp
-/tmp/deepseek_cordis-wheel-311/bin/python -I \
-  /absolute/path/to/deepseek-cordis/scripts/check_installation.py
+(
+  set -e
+  checker="$PWD/scripts/check_installation.py"
+  cd "$artifacts"
+  for py in 3.11 3.12 3.13; do
+    uv venv --no-project --python "$py" "venv-$py"
+    uv pip install --no-deps --python "venv-$py/bin/python" "$wheel"
+    "venv-$py/bin/python" -I "$checker"
+  done
+)
 ```
 
-Repeat with Python 3.12 and 3.13 and distinct environment paths. `-I` excludes
-checkout and user import paths. The checker requires the installed module to
+`-I` excludes checkout and user import paths. The checker requires the installed module to
 live inside the environment, the checkout's package version, only the deepseek-cordis distribution,
 a non-editable wheel install, no runtime dependencies, public exports and the
 typing marker. It exercises validation, consumer-before-provider loading,
 service injection, event delivery and cleanup through installed public APIs.
 
-Phase 14 verification passed the 379-test suite on Python 3.11.15 and clean wheel
-installation checks on Python 3.11.15, 3.12.13 and 3.13.13. These installation
-checks are smoke checks; Phase 15 adds a full multi-version CI matrix.
+The installation checks are smoke tests. Run the full suite on each supported
+Python version as described in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Publication boundary
 

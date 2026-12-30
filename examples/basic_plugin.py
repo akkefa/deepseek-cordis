@@ -15,8 +15,8 @@ async def worker(ctx: Context, config: object) -> object:
 async def main() -> None:
     root = Context()
     scope = root.extend({"label": "demo"})
-    first = await scope.plugin(worker, "first")
-    second = await scope.plugin(worker, "second")
+    first = await scope.use(worker, "first")
+    second = await scope.use(worker, "second")
     assert first.runtime is second.runtime
     assert root.registry.size == 1
     await first.dispose()

@@ -9,7 +9,16 @@ from typing import cast
 
 import pytest
 
-from deepseek_cordis import Context, CordisError, FiberState, ScopeLabel, Service, current_context
+from deepseek_cordis import (
+    Context,
+    CordisError,
+    FiberState,
+    PluginMeta,
+    PluginSpec,
+    ScopeLabel,
+    Service,
+    current_context,
+)
 
 
 class Database(Service):
@@ -244,7 +253,8 @@ def test_intercept_precedence_and_immutable_copied_entries() -> None:
 
 
 @pytest.mark.asyncio
-async def test_inject_mapping_adds_per_mount_intercept_over_ancestor_config() -> None:
+async def test_inject_mapping_adds_per_mount_config_below_ancestor_intercepts() -> None:
+    """Harness 1511a6e: ctx.intercept() overrides config given in inject."""
     root = Context().intercept("database", {"timeout": 1, "shared": True})
     await root.plugin(Database)
     configs: list[dict[str, object]] = []
@@ -253,16 +263,142 @@ async def test_inject_mapping_adds_per_mount_intercept_over_ancestor_config() ->
         service = ctx.require("database")
         assert isinstance(service, Database)
         assert current_context() is ctx
-        configs.append(service.resolve_config())
+        configs.append(service.resolve_intercept())
 
-    declaration: dict[str, object] = {"database": {"timeout": 2}}
+    declaration: dict[str, object] = {"database": {"timeout": 2, "mount": "first"}}
     first = root.inject(declaration, consumer)
-    declaration["database"] = {"timeout": 3}
+    declaration["database"] = {"timeout": 3, "mount": "second"}
     second = root.inject(declaration, consumer)
     await asyncio.gather(first.wait(), second.wait())
     assert first.runtime is second.runtime
-    assert configs == [{"timeout": 2, "shared": True}, {"timeout": 3, "shared": True}]
+    assert configs == [
+        {"timeout": 1, "shared": True, "mount": "first"},
+        {"timeout": 1, "shared": True, "mount": "second"},
+    ]
     assert root.resolve_config("database")["timeout"] == 1
+    await root.fiber.dispose()
+
+
+@pytest.mark.asyncio
+async def test_injected_config_sits_below_outer_and_inner_intercepts() -> None:
+    """Harness cordis-core-rc12.spec.ts: merges injected metadata under context intercepts."""
+    root = Context()
+    await root.use(Database)
+    seen: list[dict[str, object]] = []
+
+    def consumer(ctx: Context, config: object) -> None:
+        inner = ctx.intercept("database", {"c": 3})
+        service = inner.require("database")
+        assert isinstance(service, Database)
+        seen.append(service.resolve_intercept(ctx=inner))
+        seen.append(inner.resolve_config("database", {"a": 0, "base": True}, {"b": 9}))
+
+    await root.intercept("database", {"b": 2}).inject({"database": {"a": 1, "b": 1}}, consumer)
+    assert seen == [{"a": 1, "b": 2, "c": 3}, {"a": 1, "b": 9, "c": 3, "base": True}]
+    await root.fiber.dispose()
+
+
+@pytest.mark.asyncio
+async def test_injected_config_comes_from_the_plugin_that_admits_the_access() -> None:
+    """Harness 1511a6e: a nested plugin inherits it only until it injects the service itself."""
+    root = Context()
+    await root.use(Database)
+    seen: dict[str, object] = {}
+
+    def reader(label: str) -> object:
+        def read(ctx: Context, config: object) -> None:
+            seen[label] = ctx.resolve_config("database")
+
+        return read
+
+    async def outer(ctx: Context, config: object) -> None:
+        await ctx.use(reader("inherits"))
+        await ctx.use(PluginSpec(reader("own"), PluginMeta(inject={"database": {"a": "own"}})))
+        await ctx.use(PluginSpec(reader("none"), PluginMeta(inject=["database"])))
+
+    await root.inject({"database": {"a": "outer", "b": "outer"}}, outer)
+    assert seen == {
+        "inherits": {"a": "outer", "b": "outer"},
+        "own": {"a": "own"},
+        "none": {},
+    }
+    await root.fiber.dispose()
+
+
+class Tagged(Database):
+    def merge_intercept(self, *values: Mapping[str, object]) -> dict[str, object]:
+        return {"tags": [value["tag"] for value in values]}
+
+
+class LegacyTagged(Database):
+    @staticmethod
+    def merge_config(*layers: Mapping[str, object]) -> dict[str, object]:
+        return {"tags": [layer["tag"] for layer in layers]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plugin", [Tagged, LegacyTagged])
+async def test_custom_merge_receives_injected_config_first(plugin: type[Database]) -> None:
+    root = Context()
+    await root.use(plugin)
+    seen: list[object] = []
+
+    def consumer(ctx: Context, config: object) -> None:
+        inner = ctx.intercept("database", {"tag": "inner"})
+        service = ctx.require("database")
+        assert isinstance(service, Database)
+        seen.append(service.resolve_intercept(ctx=inner))
+
+    await root.intercept("database", {"tag": "outer"}).inject(
+        {"database": {"tag": "inject"}}, consumer
+    )
+    assert seen == [{"tags": ["inject", "outer", "inner"]}]
+    await root.fiber.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_label", [False, True])
+async def test_isolated_views_never_fall_back_to_the_injected_service(same_label: bool) -> None:
+    """Harness cordis-core-rc12.spec.ts: isolation is a boundary even with the same label."""
+    root = Context()
+    root.provide("database", "outer")
+    seen: list[object] = []
+
+    def read(ctx: Context, config: object) -> None:
+        try:
+            seen.append(ctx.require("database"))
+        except CordisError as error:
+            seen.append(error.code)
+
+    async def owner(ctx: Context, config: object) -> None:
+        isolated = ctx.isolate("database", ctx.service_scope("database") if same_label else None)
+        await ctx.use(read)
+        await isolated.use(read)
+        read(isolated, None)
+
+    await root.inject(["database"], owner)
+    assert seen == ["outer", "UNDECLARED_SERVICE", "UNDECLARED_SERVICE"]
+    await root.fiber.dispose()
+
+
+@pytest.mark.asyncio
+async def test_isolated_view_uses_its_own_provision_until_it_is_withdrawn() -> None:
+    root = Context()
+    root.provide("database", "outer")
+    seen: list[object] = []
+
+    async def owner(ctx: Context, config: object) -> None:
+        isolated = ctx.isolate("database")
+        withdraw = isolated.provide("database", "inner")
+        await isolated.use(lambda child, cfg: seen.append(child.require("database")))
+        seen.extend([ctx.require("database"), isolated.require("database")])
+        await remove(withdraw)
+        with pytest.raises(CordisError) as error:
+            isolated.require("database")
+        seen.extend([error.value.code, ctx.require("database")])
+
+    await root.inject(["database"], owner)
+    assert seen == ["inner", "outer", "inner", "UNDECLARED_SERVICE", "outer"]
     await root.fiber.dispose()
 
 

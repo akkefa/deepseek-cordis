@@ -14,6 +14,22 @@ class CordisError(RuntimeError):
         super().__init__(message or code)
 
 
+class FiberError(CordisError):
+    """The Fiber's current lifecycle state does not allow the operation.
+
+    NOT_LIVE: effects, listeners, tasks and child plugins need a LOADING or ACTIVE Fiber.
+    DISPOSED: restart and update need a Fiber that has not been disposed.
+    """
+
+    messages = {
+        "NOT_LIVE": "fiber is not live",
+        "DISPOSED": "fiber has been disposed",
+    }
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        super().__init__(code, message or self.messages.get(code))
+
+
 @dataclass(frozen=True)
 class ValidationIssue:
     """One diagnostic with a copied field/index path."""

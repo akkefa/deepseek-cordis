@@ -1,7 +1,7 @@
 # Contributing to deepseek-cordis
 
 deepseek-cordis is an independent Python implementation of the Cordis runtime model
-used by DeepSeek Harness. Its `0.1.0` API is alpha and compatibility is partial.
+used by DeepSeek Harness. Its API is alpha and compatibility is partial.
 Start with [the mental model](docs/mental-model.md),
 [the compatibility matrix](docs/compatibility.md), and
 [the architecture decisions](docs/adr/0001-phase-0-foundation.md).
@@ -23,10 +23,14 @@ intentional dependency change, update `pyproject.toml` and regenerate `uv.lock`.
 ## Make a focused change
 
 Work one reviewed phase or issue at a time. Before changing runtime behavior,
-inspect the pinned vendored Harness source and corresponding Cordis tests.
+inspect the vendored Harness source and its tests. Use the "Ported through" commit in the
+[upstream sync guide](docs/upstream-sync.md), or the newer commit you are porting.
 Describe the observed contract and how Python will express it, then add a
 behavior test that exercises public APIs. Cover failure and cleanup paths when
 resource ownership, cancellation or dependency activation changes.
+
+To bring in newer Cordis or Harness changes, follow the same guide. It also records what
+is ported and what is pending. AI agents start from `AGENTS.md`.
 
 Keep upstream fixes distinct from the primary compatibility target. Record
 deliberate deviations in `docs/adr/`, and update the compatibility matrix and
@@ -41,7 +45,7 @@ rather than documenting a second conflicting contract.
 
 ## Check before proposing a change
 
-Run the same checks as CI:
+Run the same checks as CI. Delete `dist/` first if it holds an older build:
 
 ```sh
 uv run --locked --group packaging pytest -W error
@@ -50,9 +54,8 @@ uv run --locked --group packaging ruff format --check .
 uv run --locked --group packaging mypy --python-version 3.11 src tests examples scripts
 uv build
 uv run --locked --group packaging python scripts/check_distribution.py \
-  dist/deepseek_cordis-0.1.0-py3-none-any.whl dist/deepseek_cordis-0.1.0.tar.gz
-uv run --locked --group packaging twine check --strict \
-  dist/deepseek_cordis-0.1.0-py3-none-any.whl dist/deepseek_cordis-0.1.0.tar.gz
+  dist/*.whl dist/*.tar.gz
+uv run --locked --group packaging twine check --strict dist/*.whl dist/*.tar.gz
 ```
 
 For a full local version matrix, set `export UV_PYTHON=3.12`, run

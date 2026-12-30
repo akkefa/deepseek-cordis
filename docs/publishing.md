@@ -1,9 +1,8 @@
 # Publish deepseek-cordis from a GitHub tag
 
-The package is built and locally validated. `.github/workflows/release.yml`
-implements production PyPI publishing when a pushed tag matches the package
-version, for example `v0.1.0`. No package was uploaded while implementing this
-workflow. The account and repository settings below must be configured first.
+`.github/workflows/release.yml` publishes to production PyPI when a pushed tag
+matches `v` followed by the package version in `pyproject.toml`. For local
+verification without publishing, use [the packaging guide](packaging.md).
 
 ## One-time setup
 
@@ -47,20 +46,19 @@ from tests and building, and downloads this run's checked artifact pair.
 ## Create a release
 
 1. Update `[project].version` in `pyproject.toml`, refresh `uv.lock` with `uv lock`,
-   and update the changelog and current documentation. For the first release,
-   the prepared version is already `0.1.0`; replace its Unreleased heading with
-   the actual release date when ready. Keep the alpha/partial-compatibility claims.
-2. Commit and push the release workflow and version changes. Review the initial
-   GitHub-hosted CI result before creating the tag.
-3. Tag that exact release commit and push the tag:
+   and update the changelog and current documentation. Verify `uv version --short`
+   reports the intended new version.
+2. Commit and push the release changes. Review the GitHub-hosted CI result before
+   creating the tag.
+3. Only when authorized to publish, tag that exact release commit and push the tag:
 
    ```sh
-   git tag -a v0.1.0 -m "deepseek-cordis 0.1.0"
-   git push origin v0.1.0
+   version="$(uv version --short)"
+   git tag -a "v$version" -m "deepseek-cordis $version" &&
+     git push origin "refs/tags/v$version"
    ```
 
-   These are instructions for the maintainer; they were not executed as part of
-   implementing publishing. A local tag does not trigger GitHub Actions until
+   A local tag does not trigger GitHub Actions until
    pushed. Creating the tag through GitHub's UI also targets a specific commit;
    that commit must contain the workflow and matching package version.
 4. Watch the **Publish to PyPI** workflow in GitHub Actions. It validates the tag,
@@ -70,8 +68,9 @@ from tests and building, and downloads this run's checked artifact pair.
    install from the index in a clean environment:
 
    ```sh
+   version="$(uv version --short)"
    uv venv --no-project /tmp/deepseek_cordis-pypi-check
-   uv pip install --python /tmp/deepseek_cordis-pypi-check/bin/python deepseek-cordis==0.1.0
+   uv pip install --python /tmp/deepseek_cordis-pypi-check/bin/python "deepseek-cordis==$version"
    /tmp/deepseek_cordis-pypi-check/bin/python -I -c \
      "from importlib.metadata import version; import deepseek_cordis; print(version('deepseek-cordis'))"
    ```

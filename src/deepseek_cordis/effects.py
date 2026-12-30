@@ -6,20 +6,17 @@ import asyncio
 import inspect
 import logging
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from ._ownership import executing, in_effect, join
 from .errors import CordisError
-from .scope import _current_context
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .context import Context
     from .fiber import Cleanup, Fiber
-
-_active_effects: ContextVar[tuple[Effect, ...]] = ContextVar("deepseek_cordis_effects", default=())
 
 
 @dataclass(frozen=True)
@@ -52,16 +49,18 @@ class Effect:
         setup: Callable[[], object],
         label: str = "anonymous",
         *,
-        _valid: Callable[[], bool] | None = None,
+        _activation: Callable[[], bool] | None = None,
         _context: Context | None = None,
     ) -> None:
-        owner._assert_registration()
+        owner.assert_live()
         if not callable(setup):
             raise TypeError("effect setup must be callable")
         if not isinstance(label, str):
             raise TypeError("effect label must be a string")
         self._context = _context if _context is not None else owner.ctx
-        self._valid = _valid or (lambda: True)
+        # A plugin activation has a lifecycle driver to report failure and roll
+        # back its yields *after* abort and task drain. Standalone effects don't.
+        self._activation = _activation
         self._owner = owner
         self._label = label
         self._callbacks: list[Cleanup] = []
@@ -73,35 +72,38 @@ class Effect:
         self._requested = False
         self._finished = False
         self._collected_by: Effect | None = None
+        self._dependents: set[Fiber] | None = None  # Only service registration handles.
         owner.add_cleanup(self)  # Before any setup code or reentrant owner disposal.
-        scope_token = _current_context.set(self._context)
-        token = _active_effects.set((*_active_effects.get(), self))
+        with executing(self._context, self):
+            self._start(setup)
+
+    def _start(self, setup: Callable[[], object]) -> None:
         try:
             result = setup()
             if (inspect.isawaitable(result) or isinstance(result, AsyncIterable)) and not callable(
                 result
             ):
                 try:
-                    loop = owner._bind_loop()
+                    loop = self.owner._bind_loop()
                 except BaseException:
                     if inspect.iscoroutine(result):
                         result.close()
                     raise
                 self._setup_task = loop.create_task(self._setup_async(result))
-                self._setup_task.add_done_callback(self._observe)
+                if self._activation is None:
+                    self._setup_task.add_done_callback(self._observe)
             else:
                 self._consume_sync(result)
         except (Exception, asyncio.CancelledError) as error:
             self._setup_error = error
+            if self._activation is not None:
+                raise
             self._requested = True
             try:
                 self._begin_cleanup()
             except (Exception, asyncio.CancelledError) as cleanup_error:
                 self._record_cleanup_error(cleanup_error)
             raise
-        finally:
-            _active_effects.reset(token)
-            _current_context.reset(scope_token)
 
     @property
     def owner(self) -> Fiber:
@@ -155,41 +157,39 @@ class Effect:
             raise TypeError("invalid effect setup result: expected a cleanup callable or iterable")
 
     async def _setup_async(self, result: object) -> None:
-        scope_token = _current_context.set(self._context)
-        token = _active_effects.set((*_active_effects.get(), self))
-        try:
-            if inspect.isawaitable(result):
-                self._collect(await result)
-            elif isinstance(result, AsyncIterable):
-                iterator = aiter(result)
-                try:
-                    while not self._requested and self._valid():
-                        try:
-                            value = await anext(iterator)
-                        except StopAsyncIteration:
-                            break
-                        self._collect(value)
-                finally:
-                    # Python async generators require deterministic finalization.
-                    close = getattr(iterator, "aclose", None)
-                    if close is not None:
-                        await close()
-        except (Exception, asyncio.CancelledError) as error:
-            self._setup_error = error
-            if not self._requested:
-                self._requested = True
-                try:
-                    cleanup = self._begin_cleanup()
-                    if cleanup is not None:
+        with executing(self._context, self):
+            try:
+                if inspect.isawaitable(result):
+                    self._collect(await result)
+                elif isinstance(result, AsyncIterable):
+                    await self._consume_async(result)
+            except (Exception, asyncio.CancelledError) as error:
+                self._setup_error = error
+                if self._activation is None and not self._requested:
+                    self._requested = True
+                    try:
+                        self._begin_cleanup()
                         # This cleanup does not join its own failing setup Task.
                         if self._dispose_task is not None:
                             await asyncio.shield(self._dispose_task)
-                except (Exception, asyncio.CancelledError) as cleanup_error:
-                    self._record_cleanup_error(cleanup_error)
-            raise
+                    except (Exception, asyncio.CancelledError) as cleanup_error:
+                        self._record_cleanup_error(cleanup_error)
+                raise
+
+    async def _consume_async(self, result: AsyncIterable[object]) -> None:
+        iterator = aiter(result)
+        try:
+            while not self._requested and (self._activation is None or self._activation()):
+                try:
+                    value = await anext(iterator)
+                except StopAsyncIteration:
+                    break
+                self._collect(value)
         finally:
-            _active_effects.reset(token)
-            _current_context.reset(scope_token)
+            # Python async generators require deterministic finalization.
+            close = getattr(iterator, "aclose", None)
+            if close is not None:
+                await close()
 
     def _observe(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled():
@@ -248,61 +248,44 @@ class Effect:
     async def _cleanup_async(
         self, first: Awaitable[object], remaining: list[Cleanup], errors: list[BaseException]
     ) -> None:
-        scope_token = _current_context.set(self._context)
-        token = _active_effects.set((*_active_effects.get(), self))
         try:
-            try:
-                await first
-            except (Exception, asyncio.CancelledError) as error:
-                errors.append(error)
-            for callback in remaining:
+            with executing(self._context, self):
                 try:
-                    result = (
-                        callback._dispose_owned() if isinstance(callback, Effect) else callback()
-                    )
-                    if inspect.isawaitable(result):
-                        await result
+                    await first
                 except (Exception, asyncio.CancelledError) as error:
                     errors.append(error)
-            if errors:
-                self._cleanup_error = self._combine(errors)
-                raise self._cleanup_error
+                await self._drain(remaining, errors)
         finally:
             self._finish()
-            _active_effects.reset(token)
-            _current_context.reset(scope_token)
 
     async def _dispose_after_setup(self) -> None:
-        scope_token = _current_context.set(self._context)
-        token = _active_effects.set((*_active_effects.get(), self))
         try:
-            if self._setup_task is not None:
-                try:
-                    await asyncio.shield(self._setup_task)
-                except (Exception, asyncio.CancelledError):
-                    pass  # Rollback first; rethrow the retained setup error below.
-            # Don't let _begin_cleanup replace our task and cause self-joining.
-            callbacks = self._callbacks[::-1]
-            self._callbacks.clear()
-            errors: list[BaseException] = []
-            for callback in callbacks:
-                try:
-                    result = (
-                        callback._dispose_owned() if isinstance(callback, Effect) else callback()
-                    )
-                    if inspect.isawaitable(result):
-                        await result
-                except (Exception, asyncio.CancelledError) as error:
-                    errors.append(error)
-            if errors:
-                self._cleanup_error = self._combine(errors)
-                raise self._cleanup_error
-            if self._setup_error is not None:
-                raise self._setup_error
+            with executing(self._context, self):
+                if self._setup_task is not None:
+                    try:
+                        await asyncio.shield(self._setup_task)
+                    except (Exception, asyncio.CancelledError):
+                        pass  # Rollback first; rethrow the retained setup error below.
+                # Don't let _begin_cleanup replace our task and cause self-joining.
+                callbacks = self._callbacks[::-1]
+                self._callbacks.clear()
+                await self._drain(callbacks, [])
+                if self._setup_error is not None:
+                    raise self._setup_error
         finally:
             self._finish()
-            _active_effects.reset(token)
-            _current_context.reset(scope_token)
+
+    async def _drain(self, callbacks: list[Cleanup], errors: list[BaseException]) -> None:
+        for callback in callbacks:
+            try:
+                result = callback._dispose_owned() if isinstance(callback, Effect) else callback()
+                if inspect.isawaitable(result):
+                    await result
+            except (Exception, asyncio.CancelledError) as error:
+                errors.append(error)
+        if errors:
+            self._cleanup_error = self._combine(errors)
+            raise self._cleanup_error
 
     def __call__(self) -> Awaitable[None] | None:
         if self._requested:
@@ -315,34 +298,43 @@ class Effect:
             self._dispose_task.add_done_callback(self._observe)
             return _Join(self)
         self._requested = True
-        scope_token = _current_context.set(self._context)
-        token = _active_effects.set((*_active_effects.get(), self))
-        try:
+        with executing(self._context, self):
             return self._begin_cleanup()
-        finally:
-            _active_effects.reset(token)
-            _current_context.reset(scope_token)
 
     def _dispose_owned(self) -> Awaitable[None] | None:
-        result = self()
-        return (
-            _Join(self)
-            if self._dispose_task is not None or self._cleanup_error is not None
-            else result
-        )
+        # The structural owner must still drain a withdrawal even if a consumer
+        # requested it and cannot await its public handle.
+        self()
+        if self._dispose_task is not None:
+            self.owner._bind_loop()
+            return asyncio.shield(self._dispose_task)
+        if self._cleanup_error is not None:
+            raise self._cleanup_error
+        return None
+
+    def _consumers(self) -> set[Fiber]:
+        """Snapshot consumers of registrations collected anywhere in this effect."""
+        consumers: set[Fiber] = set()
+        pending = [self]
+        while pending:
+            effect = pending.pop()
+            if effect._dependents is not None:
+                consumers.update(effect._dependents)
+            pending.extend(effect._children)
+        return consumers
 
     async def _join(self) -> None:
-        if self in _active_effects.get():
+        if in_effect(self):
             raise CordisError("REENTRANT_AWAIT", "cannot await own effect setup or cleanup")
         if self._dispose_task is not None:
             self.owner._bind_loop()
-            await asyncio.shield(self._dispose_task)
+            await join(self._dispose_task, self._consumers(), withdrawal=True)
         elif self._cleanup_error is not None:
             raise self._cleanup_error
 
     async def wait(self) -> Effect:
         """Wait for setup, returning this callable disposer without disposing it."""
-        if self in _active_effects.get():
+        if in_effect(self):
             raise CordisError("REENTRANT_AWAIT", "cannot await own effect setup or cleanup")
         if self._setup_task is not None:
             self.owner._bind_loop()

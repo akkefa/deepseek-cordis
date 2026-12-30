@@ -34,19 +34,26 @@ def server(ctx, config):
 
 ## Activation and ownership
 
-Mounting checks that the declaration exposes callable validate(value) before
-allocating a Fiber. It captures that callable for the mount. Validation itself
-runs after the loading checkpoint and injected-service snapshot, immediately before
-plugin setup or class construction. A PENDING mount does not validate. Validators
-run under the mount's current_context(), so explicitly declared requirements can
-be read there. Disposing a mount before activation skips validation entirely.
+Mounting checks that the declaration exposes callable `validate(value)` before
+allocating a Fiber. It captures that callable for the mount. The Fiber takes its
+service snapshot before publishing LOADING, so even an immediate `update()` can
+read declared requirements. Activation validation runs after the loading checkpoint,
+just before setup or class construction, under the mount's `current_context()`.
+A PENDING mount does not validate. Disposing before activation skips its validation.
 
 Every activation, including restart and service restoration, validates the retained
-raw input again. `Fiber.raw_config` preserves that input by identity and may be
-assigned without triggering a reload, including after disposal. `Fiber.config` is raw until validation first
-succeeds, then retains the last successful resolution. `Fiber.effective_config` is
+raw input again. While an activation target exists, `Fiber.update(config)` validates
+before replacing the input or emitting `internal/commit`. This includes updates from
+an UNLOADING observer during restart. Rejection leaves both the raw and running
+configuration unchanged. Without a target, validation is deferred to the next load.
+See [updating configuration](lifecycle.md#updating-configuration).
+
+`Fiber.raw_config` preserves input identity and may be assigned without triggering
+a reload, including after disposal. `Fiber.config` holds the original mount input
+until validation first succeeds, then retains the last successful resolution.
+`Fiber.effective_config` is
 `None` before first publication and then identifies the configuration passed to the
-latest successful activation.
+latest activation, or a later update that was applied in place.
 If a later validation fails, the last successful config remains inspectable.
 Constructors, setup and Service.config receive the resolved value by identity.
 Without a validator, raw input passes unchanged. Input is not copied or frozen;
@@ -58,9 +65,10 @@ The callable is captured at mounting; replacing the validator's validate attribu
 later does not replace that mount's callable. Mutable validator state still follows
 ordinary Python identity semantics.
 
-Failure skips setup, drains owned resources, leaves the Fiber FAILED and retains
-the same error for await/wait. The registry record remains until disposal, allowing
-restart recovery. Arbitrary validator exceptions retain their original types;
+If activation validation fails, the Fiber skips setup, drains owned resources and
+enters FAILED. Awaiting it rethrows the same error. The registry record remains
+until disposal, allowing recovery through `update()`; restart alone does not retry.
+Validator exceptions retain their types;
 ValidationError is the structured error an adapter can choose to raise. Its immutable
 ValidationIssue entries include a message and copied field/index path, aggregated
 as `invalid config` diagnostics. This does not use CordisError misuse codes.
@@ -80,9 +88,10 @@ Defaults and transformations belong to validator implementations. Optional Pydan
 dataclass and other schema adapters remain separate future work. There is no automatic
 Standard Schema envelope, JavaScript symbol brand or library-specific conversion.
 
-Loader expression evaluation, internal/update persistence hooks and the Fiber.update
-API remain future work with the loader. Operation intercept config
-still uses explicit Service.resolve_config/merge_config; plugin validators do not
+`internal/commit` reports raw input for persistence, not proof that activation succeeded.
+For pending and failed mounts the input may not have been validated yet. The loader does
+not persist it, and loader expression evaluation remains future work. Operation intercept
+config uses explicit Service.resolve_intercept/merge_intercept; plugin validators do not
 automatically validate or merge those layers. No discovery, hot reload or configuration
 file reader is introduced in this phase.
 

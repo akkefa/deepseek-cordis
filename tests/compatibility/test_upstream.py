@@ -356,6 +356,19 @@ async def test_disposed_consumer_cannot_read_required_snapshot() -> None:
     await root.fiber.dispose()
 
 
+async def test_each_update_reactivates_the_plugin_with_the_new_config() -> None:
+    root = Context()
+    calls: list[object] = []
+    fiber = await root.use(lambda ctx, config: calls.append(config), {"msg": "hello"})
+    fiber.update({"msg": "world"})
+    await fiber
+    assert calls == [{"msg": "hello"}, {"msg": "world"}]
+    fiber.update({"msg": "!!!"})
+    await fiber
+    assert calls == [{"msg": "hello"}, {"msg": "world"}, {"msg": "!!!"}]
+    await root.fiber.dispose()
+
+
 @pytest.mark.parametrize("mode", ["return", "yield", "async-return", "async-yield"])
 async def test_effect_setup_error_rolls_back_only_collected_resources(mode: str) -> None:
     root = Context()

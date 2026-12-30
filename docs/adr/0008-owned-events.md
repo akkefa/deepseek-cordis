@@ -1,3 +1,6 @@
+> The None/False bail rule, the first-error stop in emit and delivery to removed listeners were
+> replaced by [ADR 0021](0021-harness-4-3-contracts.md).
+
 # ADR 0008: Owned listeners and explicit dispatch policies
 
 Status: accepted for Phase 7. The parallel telemetry decision below is superseded

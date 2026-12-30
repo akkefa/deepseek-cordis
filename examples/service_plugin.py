@@ -27,7 +27,7 @@ def consumer(ctx: Context, config: object) -> object:
 
 async def main() -> None:
     root = Context()
-    database = await root.plugin(Database, "connection")
+    database = await root.use(Database, "connection")
     worker = await root.inject(["database"], consumer)
     await database.restart()
     await worker

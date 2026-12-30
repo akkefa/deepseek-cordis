@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 
-from deepseek_cordis import Context, CordisError, Fiber, FiberState
+from deepseek_cordis import Context, CordisError, Fiber, FiberError, FiberState
 
 
 def assert_state(fiber: Fiber, expected: FiberState) -> None:
@@ -88,7 +88,7 @@ async def test_async_setup_and_cleanup_are_awaited() -> None:
 
 
 @pytest.mark.asyncio
-async def test_assert_active_and_official_lifecycle_publications() -> None:
+async def test_official_lifecycle_publications() -> None:
     root = Context()
     plugin_events: list[tuple[int | None, FiberState]] = []
     status_events: list[tuple[FiberState, FiberState]] = []
@@ -102,7 +102,6 @@ async def test_assert_active_and_official_lifecycle_publications() -> None:
     )
 
     fiber = root.plugin(lambda ctx, config: None)
-    fiber.assert_active()
     assert plugin_events == [(fiber.uid, FiberState.PENDING)]
     await fiber
     assert status_events == [
@@ -116,32 +115,162 @@ async def test_assert_active_and_official_lifecycle_publications() -> None:
         (FiberState.ACTIVE, FiberState.UNLOADING),
         (FiberState.UNLOADING, FiberState.DISPOSED),
     ]
-    with pytest.raises(CordisError, match="INACTIVE_EFFECT"):
-        fiber.assert_active()
     await root.fiber.dispose()
 
 
 @pytest.mark.asyncio
-async def test_internal_plugin_pending_and_loading_effects_are_owned() -> None:
+async def test_effects_are_rejected_pending_and_owned_while_loading() -> None:
+    """Harness d6db1ae: only LOADING and ACTIVE Fibers accept new effects."""
     root = Context()
     cleaned: list[str] = []
+    rejected: list[str] = []
 
     def observe(fiber: Fiber) -> None:
-        if fiber.name == "state_probe" and fiber.uid is not None:
+        if fiber.name == "state_probe" and not fiber.is_disposed:
             assert fiber.state is FiberState.PENDING
-            fiber.ctx.effect(
-                lambda: lambda: cleaned.append("pending"),
-                "pending-effect",
-            )
+            with pytest.raises(FiberError) as error:
+                fiber.ctx.effect(lambda: lambda: cleaned.append("pending"), "pending-effect")
+            rejected.append(error.value.code)
 
     def state_probe(ctx: Context, config: object) -> None:
         assert ctx.fiber.state is FiberState.LOADING
         ctx.effect(lambda: lambda: cleaned.append("loading"), "loading-effect")
 
     root.on("internal/plugin", observe)
-    fiber = await root.plugin(state_probe)
+    fiber = await root.use(state_probe)
     await fiber.dispose()
-    assert sorted(cleaned) == ["loading", "pending"]
+    assert rejected == ["NOT_LIVE"]
+    assert cleaned == ["loading"]
+    await root.fiber.dispose()
+
+
+@pytest.mark.asyncio
+async def test_identity_and_liveness_follow_the_lifecycle() -> None:
+    """Harness d6db1ae, 2d200d4, e5d6c92: cordis-core-liveness.spec.ts."""
+    root = Context()
+    assert root.fiber.id == 0
+    fiber = root.inject(["database"], lambda ctx, config: None)
+    identity = fiber.id
+    assert identity == fiber.uid == 1
+    assert (fiber.is_live, fiber.is_ready, fiber.is_disposed) == (False, False, False)
+
+    root.provide("database", object())
+    assert_state(fiber, FiberState.LOADING)
+    assert (fiber.is_live, fiber.is_ready) == (True, False)
+    await fiber
+    assert (fiber.is_live, fiber.is_ready) == (True, True)
+    fiber.assert_live()
+    fiber.assert_active()
+
+    fiber.restart()
+    assert_state(fiber, FiberState.UNLOADING)
+    assert (fiber.is_live, fiber.is_ready, fiber.is_disposed) == (False, False, False)
+    for check in (fiber.assert_live, fiber.assert_active):
+        with pytest.raises(FiberError, match="fiber is not live") as error:
+            check()
+        assert error.value.code == "NOT_LIVE"
+    assert fiber.uid == identity
+    await fiber
+
+    await fiber.dispose()
+    assert (fiber.is_live, fiber.is_ready, fiber.is_disposed) == (False, False, True)
+    assert fiber.id == identity
+    assert fiber.uid is None
+    await root.fiber.dispose()
+
+
+@pytest.mark.asyncio
+async def test_loading_fiber_stays_live_after_disposal_is_requested() -> None:
+    root = Context()
+    started, release = asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+
+    async def setup(ctx: Context, config: object) -> None:
+        started.set()
+        await release.wait()
+        ctx.effect(lambda: lambda: calls.append("released"))
+        calls.append("registered")
+
+    fiber = root.use(setup)
+    await started.wait()
+    disposal = fiber.dispose()
+    assert fiber.is_disposed and fiber.is_live
+    release.set()
+    await disposal
+    assert calls == ["registered", "released"]
+    assert_state(fiber, FiberState.DISPOSED)
+    await root.fiber.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["pending", "failed"])
+async def test_idle_fiber_is_disposed_without_unloading(kind: str) -> None:
+    """Harness 1511a6e: there is nothing to unload, so UNLOADING is never published."""
+    root = Context()
+
+    def broken(ctx: Context, config: object) -> None:
+        raise ValueError("startup")
+
+    fiber = root.inject(["missing"], broken) if kind == "pending" else root.use(broken)
+    if kind == "failed":
+        with pytest.raises(ValueError):
+            await fiber
+    changes: list[tuple[FiberState, FiberState]] = []
+    root.on("internal/status", lambda changed, old: changes.append((old, changed.state)))
+    disposal = fiber.dispose()
+    assert_state(fiber, FiberState.DISPOSED)
+    await disposal
+    assert changes == [(FiberState[kind.upper()], FiberState.DISPOSED)]
+    assert root.registry.size == 0
+    await root.fiber.dispose()
+
+
+@pytest.mark.asyncio
+async def test_failing_status_observer_is_logged_and_does_not_strand_the_fiber(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = Context()
+    changes: list[str] = []
+
+    def observe(fiber: Fiber, old: FiberState) -> None:
+        changes.append(fiber.state.name)
+        raise RuntimeError("observer failed")
+
+    fiber = await root.use(lambda ctx, config: None)
+    root.on("internal/status", observe)
+    await asyncio.wait_for(fiber.restart().wait(), 1)
+    assert_state(fiber, FiberState.ACTIVE)
+    assert changes == ["UNLOADING", "LOADING", "ACTIVE"]
+    assert caplog.text.count("status observer failed") == 3
+    await root.fiber.dispose()
+
+
+@pytest.mark.asyncio
+async def test_status_observers_can_request_the_next_transition() -> None:
+    root = Context()
+    calls: list[object] = []
+    requested: list[FiberState] = []
+
+    def setup(ctx: Context, config: object) -> None:
+        calls.append(config)
+        if config == "bad":
+            raise ValueError("startup")
+
+    def observe(fiber: Fiber, old: FiberState) -> None:
+        if fiber.state in requested:
+            return
+        if fiber.state is FiberState.FAILED:
+            requested.append(fiber.state)
+            fiber.update("good")
+        elif fiber.state is FiberState.ACTIVE:
+            requested.append(fiber.state)
+            fiber.restart()
+
+    root.on("internal/status", observe)
+    fiber = await asyncio.wait_for(root.use(setup, "bad").wait(), 1)
+    assert calls == ["bad", "good", "good"]
+    assert requested == [FiberState.FAILED, FiberState.ACTIVE]
+    assert_state(fiber, FiberState.ACTIVE)
     await root.fiber.dispose()
 
 
@@ -238,8 +367,9 @@ async def test_internal_plugin_publication_failure_rolls_back_mount() -> None:
         raise RuntimeError("publication failed")
 
     root.on("internal/plugin", reject)
-    with pytest.raises(RuntimeError, match="publication failed"):
+    with pytest.raises(ExceptionGroup) as caught:
         root.plugin(lambda ctx, config: pytest.fail("setup must not run"))
+    assert [str(error) for error in caught.value.exceptions] == ["publication failed"]
     assert len(published) >= 1
     await published[0].wait()
     assert published[0].state is FiberState.DISPOSED
@@ -272,14 +402,14 @@ async def test_disposal_before_checkpoint_skips_setup() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pending_cleanup_drains_on_disposal() -> None:
-    calls: list[str] = []
+async def test_pending_fiber_rejects_cleanup_registration() -> None:
     fiber = Fiber(Context(), lambda ctx, config: None)
     fiber._set_epoch(None)
     await fiber
-    fiber.add_cleanup(lambda: calls.append("pending cleanup"))
+    with pytest.raises(FiberError) as error:
+        fiber.add_cleanup(lambda: pytest.fail("rejected cleanup must not run"))
+    assert error.value.code == "NOT_LIVE"
     await fiber.dispose()
-    assert calls == ["pending cleanup"]
 
 
 @pytest.mark.asyncio
@@ -305,7 +435,7 @@ async def test_setup_failure_rolls_back_registered_cleanup_and_surfaces_error() 
 
 
 @pytest.mark.asyncio
-async def test_restart_recovers_from_setup_failure() -> None:
+async def test_only_update_recovers_from_setup_failure() -> None:
     calls = 0
 
     def setup(ctx: Context, config: object) -> None:
@@ -317,9 +447,14 @@ async def test_restart_recovers_from_setup_failure() -> None:
     fiber = Fiber(Context(), setup)
     with pytest.raises(ValueError):
         await fiber
-    await fiber.restart()
+    with pytest.raises(ValueError, match="first run"):
+        await fiber.restart()
+    assert_state(fiber, FiberState.FAILED)
+    assert calls == 1
+    await fiber.update("retry")
     assert_state(fiber, FiberState.ACTIVE)
     assert fiber.error is None
+    assert fiber.config == "retry"
     assert calls == 2
     await fiber.dispose()
 
@@ -546,7 +681,7 @@ async def test_cleanup_cannot_register_more_cleanup_or_children() -> None:
 
     fiber = await Fiber(Context(), lambda ctx, config: cleanup)
     await fiber.restart()
-    assert errors == ["INACTIVE_EFFECT", "INACTIVE_EFFECT"]
+    assert errors == ["NOT_LIVE", "NOT_LIVE"]
     await fiber.dispose()
 
 
@@ -604,9 +739,11 @@ async def test_root_disposal_restarts_root_and_disposes_children() -> None:
 async def test_restart_disposed_fiber_is_rejected() -> None:
     fiber = await Fiber(Context(), lambda ctx, config: None)
     await fiber.dispose()
-    with pytest.raises(CordisError) as error:
-        fiber.restart()
-    assert error.value.code == "INACTIVE_EFFECT"
+    for request in (fiber.restart, lambda: fiber.update(None)):
+        with pytest.raises(FiberError, match="fiber has been disposed") as error:
+            request()
+        assert error.value.code == "DISPOSED"
+        assert isinstance(error.value, CordisError)
 
 
 @pytest.mark.asyncio
@@ -655,7 +792,7 @@ async def test_setup_cancellation_becomes_retained_failure_and_rolls_back() -> N
 
 
 @pytest.mark.asyncio
-async def test_failed_fiber_can_retry_when_epoch_is_refreshed() -> None:
+async def test_failed_fiber_ignores_new_epochs_until_update() -> None:
     calls = 0
 
     def setup(ctx: Context, config: object) -> None:
@@ -668,7 +805,10 @@ async def test_failed_fiber_can_retry_when_epoch_is_refreshed() -> None:
     with pytest.raises(ValueError):
         await fiber
     fiber._set_epoch((2,))
-    await fiber
+    with pytest.raises(ValueError):
+        await fiber
+    assert calls == 1
+    await fiber.update(None)
     assert calls == 2
     assert_state(fiber, FiberState.ACTIVE)
     await fiber.dispose()
@@ -714,6 +854,15 @@ def test_live_fiber_cannot_be_reused_on_another_event_loop() -> None:
 
     asyncio.run(first())
     asyncio.run(second())
+
+
+def test_loop_shutdown_before_requested_work_starts_leaks_no_coroutine() -> None:
+    async def main() -> None:
+        fiber = await Context().use(lambda ctx, config: None)
+        fiber.task(asyncio.Event().wait)
+        fiber.update(1)
+
+    asyncio.run(main())  # Leaks surface as RuntimeWarning, an error under pytest -W error.
 
 
 @pytest.mark.asyncio

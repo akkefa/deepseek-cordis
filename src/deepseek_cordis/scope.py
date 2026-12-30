@@ -17,6 +17,15 @@ class ScopeLabel:
     __slots__ = ()
 
 
+class _Isolation:
+    """One isolate() call; its identity is a boundary that injected services do not cross."""
+
+    __slots__ = ("label",)
+
+    def __init__(self, label: ScopeLabel) -> None:
+        self.label = label
+
+
 _current_context: ContextVar[Context | None] = ContextVar("deepseek_cordis_context", default=None)
 
 
